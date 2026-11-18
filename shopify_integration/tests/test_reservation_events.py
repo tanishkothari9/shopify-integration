@@ -74,7 +74,9 @@ class TestReservationPushes(OrderTestCase):
 
 	def _reserved(self):
 		return flt(
-			frappe.db.get_value("Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "reserved_qty")
+			frappe.db.get_value(
+				"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "reserved_qty"
+			)
 		)
 
 	def _fresh(self, name):
@@ -95,7 +97,7 @@ class TestReservationPushes(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": qty,
 				"rate": 50,
 				"warehouse": self.warehouse,
@@ -144,7 +146,7 @@ class TestReservationPushes(OrderTestCase):
 		row = self._fresh(name).items[0]
 		update_child_qty_rate(
 			"Sales Order",
-			frappe.as_json([{"docname": row.name, "item_code": "ORD-TEE", "qty": 1, "rate": 50}]),
+			frappe.as_json([{"docname": row.name, "item_code": self.item_code, "qty": 1, "rate": 50}]),
 			name,
 		)
 		frappe.db.commit()
@@ -166,7 +168,7 @@ class TestReservationPushes(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": 1,
 				"rate": 50,
 				"warehouse": self.warehouse,

@@ -12,6 +12,7 @@ from frappe.tests.utils import FrappeTestCase
 from frappe.utils import flt
 
 from shopify_integration.inbound.refund import owed_by_item, settle_after_refund
+from shopify_integration.tests.test_integration import a_test_store
 from shopify_integration.tests.test_orders import OrderTestCase
 
 
@@ -80,7 +81,7 @@ class TestTheEventLogFitsItsColumn(FrappeTestCase):
 
 	def _log(self):
 		doc = frappe.new_doc("Shopify Event Log")
-		doc.store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		doc.store = a_test_store()
 		doc.topic = "orders/cancelled"
 		doc.webhook_id = frappe.generate_hash(length=20)
 		doc.payload = "{}"
@@ -153,7 +154,8 @@ class TestClosingARealSalesOrder(OrderTestCase):
 			frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": self.warehouse}, "reserved_qty")
 		)
 
-	def _sales_order(self, order_gid, qty=1, item_code="ORD-TEE"):
+	def _sales_order(self, order_gid, qty=1, item_code=None):
+		item_code = item_code or self.item_code
 		doc = frappe.new_doc("Sales Order")
 		doc.customer = self.customer
 		doc.company = self.store_doc.company
@@ -183,17 +185,17 @@ class TestClosingARealSalesOrder(OrderTestCase):
 
 	def test_a_fully_refunded_order_is_closed_and_stops_reserving(self):
 		gid = "gid://shopify/Order/9101"
-		before = self._reserved("ORD-TEE")
+		before = self._reserved(self.item_code)
 		name = self._sales_order(gid)
 
-		self.assertGreater(self._reserved("ORD-TEE"), before, "the order should reserve while open")
+		self.assertGreater(self._reserved(self.item_code), before, "the order should reserve while open")
 
 		closed = settle_after_refund(self.store_doc, refund_payload(gid, [("ORD-TEE", 1, 0)]))
 		frappe.db.commit()
 
 		self.assertEqual(closed, name)
 		self.assertEqual(frappe.db.get_value("Sales Order", name, "status"), "Closed")
-		self.assertEqual(self._reserved("ORD-TEE"), before, "closing must release the reservation")
+		self.assertEqual(self._reserved(self.item_code), before, "closing must release the reservation")
 
 	def test_closing_queues_the_stock_back_to_shopify(self):
 		"""Closing is neither a submit nor a cancel, so the reservation hook never fires. The
@@ -253,22 +255,22 @@ class TestClosingARealSalesOrder(OrderTestCase):
 		"""Three ordered, one refunded before anything shipped. The order stays open because
 		two are still coming, but holding three reserves stock for a unit nobody will get."""
 		gid = "gid://shopify/Order/9104"
-		before = self._reserved("ORD-TEE")
+		before = self._reserved(self.item_code)
 		name = self._sales_order(gid, qty=3)
-		self.assertEqual(self._reserved("ORD-TEE"), before + 3)
+		self.assertEqual(self._reserved(self.item_code), before + 3)
 
 		self.assertEqual(settle_after_refund(self.store_doc, refund_payload(gid, [("ORD-TEE", 3, 2)])), name)
 		frappe.db.commit()
 
 		self.assertNotEqual(frappe.db.get_value("Sales Order", name, "status"), "Closed")
 		self.assertEqual(frappe.get_doc("Sales Order", name).items[0].qty, 2)
-		self.assertEqual(self._reserved("ORD-TEE"), before + 2, "only what is still owed")
+		self.assertEqual(self._reserved(self.item_code), before + 2, "only what is still owed")
 
 	def test_a_delivered_order_partly_returned_is_closed(self):
 		"""#1122: two delivered, one returned and refunded, one kept. currentQuantity is 1 and
 		reads as "something is owed", but nothing is -- both shipped and one came back."""
 		gid = "gid://shopify/Order/9107"
-		before = self._reserved("ORD-TEE")
+		before = self._reserved(self.item_code)
 		name = self._sales_order(gid, qty=2)
 
 		self.assertEqual(
@@ -277,17 +279,17 @@ class TestClosingARealSalesOrder(OrderTestCase):
 		frappe.db.commit()
 
 		self.assertEqual(frappe.db.get_value("Sales Order", name, "status"), "Closed")
-		self.assertEqual(self._reserved("ORD-TEE"), before, "the returned piece goes back on sale")
+		self.assertEqual(self._reserved(self.item_code), before, "the returned piece goes back on sale")
 
 	def test_an_order_with_nothing_refunded_is_left_alone(self):
 		gid = "gid://shopify/Order/9108"
 		name = self._sales_order(gid, qty=2)
-		reserved = self._reserved("ORD-TEE")
+		reserved = self._reserved(self.item_code)
 
 		self.assertIsNone(settle_after_refund(self.store_doc, refund_payload(gid, [("ORD-TEE", 2, 2)])))
 		frappe.db.commit()
 		self.assertEqual(frappe.get_doc("Sales Order", name).items[0].qty, 2)
-		self.assertEqual(self._reserved("ORD-TEE"), reserved)
+		self.assertEqual(self._reserved(self.item_code), reserved)
 
 	def test_a_cancelled_order_is_left_alone(self):
 		gid = "gid://shopify/Order/9105"
@@ -345,7 +347,7 @@ class TestARefundOfAnAlreadyCancelledOrder(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": 1,
 				"rate": 50,
 				"warehouse": self.warehouse,
@@ -383,7 +385,7 @@ class TestARefundOfAnAlreadyCancelledOrder(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": 1,
 				"rate": 50,
 				"warehouse": self.warehouse,
@@ -468,7 +470,7 @@ class TestARefundOfAnAlreadyCancelledOrder(OrderTestCase):
 class TestTheLogCanSaySkipped(FrappeTestCase):
 	def test_mark_skipped_records_the_reason(self):
 		doc = frappe.new_doc("Shopify Event Log")
-		doc.store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		doc.store = a_test_store()
 		doc.topic = "refunds/create"
 		doc.webhook_id = frappe.generate_hash(length=20)
 		doc.payload = "{}"
@@ -568,9 +570,7 @@ class TestCancellingAnUnpaidOrderWithRestock(FrappeTestCase):
 		"""The regression: #1118 logged 'has no Sales Invoice in ERPNext'."""
 		from shopify_integration.inbound.refund import create_credit_note
 
-		store = frappe.get_cached_doc(
-			"Shopify Store", frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
-		)
+		store = frappe.get_cached_doc("Shopify Store", a_test_store())
 		result = create_credit_note(store, self._refund())
 		self.assertIn("no money refunded", result.get("skipped", ""))
 
@@ -578,9 +578,7 @@ class TestCancellingAnUnpaidOrderWithRestock(FrappeTestCase):
 		"""Money went back and there is nothing to credit it against. That is a real gap."""
 		from shopify_integration.inbound.refund import create_credit_note
 
-		store = frappe.get_cached_doc(
-			"Shopify Store", frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
-		)
+		store = frappe.get_cached_doc("Shopify Store", a_test_store())
 		with self.assertRaises(frappe.ValidationError) as caught:
 			create_credit_note(store, self._refund(amount="499.00"))
 		self.assertIn("no Sales Invoice", str(caught.exception))
@@ -592,19 +590,12 @@ class TestWorkingOutWhatIsOwed(FrappeTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		from shopify_integration.tests.test_integration import SECRET_A, make_store, with_hsn
+		from shopify_integration.tests.test_integration import SECRET_A, fixture_item, make_store
 
 		cls.store = make_store("Test Store A", "test-a.myshopify.com", SECRET_A)
 		cls.store_doc = frappe.get_cached_doc("Shopify Store", cls.store)
-		if not frappe.db.exists("Item", "EAR"):
-			item = frappe.new_doc("Item")
-			item.item_code = "EAR"
-			item.item_name = "EAR"
-			item.item_group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
-			item.stock_uom = "Nos"
-			with_hsn(item)
-			item.insert(ignore_permissions=True)
-			frappe.db.commit()
+		# Its SKU is its name, as on a shop whose products were published from ERPNext.
+		cls.ear = fixture_item("EAR", cls.addClassCleanup)
 
 	def owed(self, order):
 		"""Just the map; the unidentified half has its own tests below."""
@@ -612,27 +603,27 @@ class TestWorkingOutWhatIsOwed(FrappeTestCase):
 
 	def test_a_shipped_and_returned_unit_is_not_owed(self):
 		"""#1122. currentQuantity says 1, unfulfilled says 0, and 0 is the answer."""
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 2, 1, 0)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 0})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 2, 1, 0)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 0})
 
 	def test_an_unshipped_partly_refunded_line_is_owed_what_is_left(self):
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 3, 2, 2)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 2})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 3, 2, 2)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 2})
 
 	def test_a_fully_refunded_line_is_owed_nothing(self):
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 2, 0, 0)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 0})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 2, 0, 0)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 0})
 
 	def test_an_untouched_line_is_owed_in_full(self):
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 2, 2, 2)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 2})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 2, 2, 2)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 2})
 
 	def test_the_smaller_of_the_two_always_wins(self):
 		"""Whichever way Shopify accounts for a refunded unit that had already shipped."""
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 5, 4, 1)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 1})
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 5, 1, 4)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 1})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 5, 4, 1)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 1})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 5, 1, 4)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 1})
 
 	def test_a_line_that_cannot_be_identified_is_reported_not_dropped(self):
 		"""The bug this replaced: a blank SKU was skipped, so a line still owing two units
@@ -653,8 +644,8 @@ class TestWorkingOutWhatIsOwed(FrappeTestCase):
 	def test_a_line_is_identified_by_its_variant_when_the_sku_is_blank(self):
 		link = frappe.new_doc("Shopify Item Link")
 		link.store = self.store
-		link.item_code = "EAR"
-		link.sku = "EAR"
+		link.item_code = self.ear
+		link.sku = self.ear
 		link.product_gid = "gid://shopify/Product/owed"
 		link.variant_gid = "gid://shopify/ProductVariant/owed"
 		link.insert(ignore_permissions=True)
@@ -667,8 +658,8 @@ class TestWorkingOutWhatIsOwed(FrappeTestCase):
 		order = refund_payload("gid://shopify/Order/1", [("", 2, 2, 2)])["order"]
 		order["lineItems"]["nodes"][0]["variant"] = {"id": "gid://shopify/ProductVariant/owed"}
 
-		self.assertEqual(owed_by_item(self.store_doc, order), ({"EAR": 2}, []))
+		self.assertEqual(owed_by_item(self.store_doc, order), ({self.ear: 2}, []))
 
 	def test_two_lines_of_the_same_sku_add_up(self):
-		order = refund_payload("gid://shopify/Order/1", [("EAR", 1, 1, 1), ("EAR", 2, 2, 2)])["order"]
-		self.assertEqual(self.owed(order), {"EAR": 3})
+		order = refund_payload("gid://shopify/Order/1", [(self.ear, 1, 1, 1), (self.ear, 2, 2, 2)])["order"]
+		self.assertEqual(self.owed(order), {self.ear: 3})

@@ -42,33 +42,35 @@ class InventoryTestCase(FrappeTestCase):
 		cls.store_doc.flags.ignore_mandatory = True
 		cls.store_doc.save(ignore_permissions=True)
 
-		mapping.write_product_mapping(cls.store, simple_product(sku="INV-TEE"))
-		ensure_stock("INV-TEE", cls.warehouse, 100)
+		# The name the site gave it: a site naming items by series does not call it INV-TEE.
+		cls.item_code = mapping.write_product_mapping(cls.store, simple_product(sku="INV-TEE"))["item"]
+		ensure_stock(cls.item_code, cls.warehouse, 100)
 		frappe.db.commit()
 
 	def setUp(self):
-		frappe.db.delete("Shopify Sync Queue")
+		# This store's rows only. On a working site the rest of the queue is real work.
+		frappe.db.delete("Shopify Sync Queue", {"store": self.store})
 
 
 class TestQuantityFormula(InventoryTestCase):
 	"""available = actual_qty - reserved_qty, floored (spec §10.1)."""
 
 	def set_bin(self, actual, reserved):
-		name = frappe.db.get_value("Bin", {"item_code": "INV-TEE", "warehouse": self.warehouse}, "name")
+		name = frappe.db.get_value("Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "name")
 		frappe.db.set_value("Bin", name, {"actual_qty": actual, "reserved_qty": reserved})
 
 	def test_available_is_actual_minus_reserved(self):
 		self.set_bin(100, 30)
-		self.assertEqual(inv.available_quantity("INV-TEE", self.warehouse), 70)
+		self.assertEqual(inv.available_quantity(self.item_code, self.warehouse), 70)
 
 	def test_reserved_quantity_is_not_optional(self):
 		"""The load-bearing case: a web order has raised reserved_qty but no stock has moved
 		yet. Ignoring reserved_qty here re-exposes units that are already sold."""
 		self.set_bin(100, 0)
-		before = inv.available_quantity("INV-TEE", self.warehouse)
+		before = inv.available_quantity(self.item_code, self.warehouse)
 
 		self.set_bin(100, 10)
-		after = inv.available_quantity("INV-TEE", self.warehouse)
+		after = inv.available_quantity(self.item_code, self.warehouse)
 
 		self.assertEqual(before, 100)
 		self.assertEqual(after, 90, "a reservation must reduce what Shopify may sell")
@@ -79,24 +81,24 @@ class TestQuantityFormula(InventoryTestCase):
 		Truncating each term separately gives 10 - 2 = 8, over-reporting by a unit, and
 		over-reporting is the direction that oversells."""
 		self.set_bin(10.2, 2.9)
-		self.assertEqual(inv.available_quantity("INV-TEE", self.warehouse), 7)
+		self.assertEqual(inv.available_quantity(self.item_code, self.warehouse), 7)
 
 	def test_negative_availability_is_reported_not_clamped(self):
 		"""Clamping to zero would make drift detection see a permanent disagreement it would
 		try to correct forever."""
 		self.set_bin(5, 12)
-		self.assertEqual(inv.available_quantity("INV-TEE", self.warehouse), -7)
+		self.assertEqual(inv.available_quantity(self.item_code, self.warehouse), -7)
 
 	def test_unknown_item_or_warehouse_is_zero(self):
 		self.assertEqual(inv.available_quantity("NO-SUCH-ITEM", self.warehouse), 0)
 
 	def test_location_total_sums_the_warehouses_feeding_it(self):
 		self.set_bin(40, 0)
-		self.assertEqual(inv.available_for_location(self.store_doc, "INV-TEE", LOCATION), 40)
+		self.assertEqual(inv.available_for_location(self.store_doc, self.item_code, LOCATION), 40)
 
 	def test_unmapped_location_contributes_nothing(self):
 		self.assertEqual(
-			inv.available_for_location(self.store_doc, "INV-TEE", "gid://shopify/Location/999"), 0
+			inv.available_for_location(self.store_doc, self.item_code, "gid://shopify/Location/999"), 0
 		)
 
 
@@ -105,20 +107,26 @@ class TestTriggers(InventoryTestCase):
 
 	def test_stock_movement_queues_a_push(self):
 		with patch.object(engine, "schedule_drain"):
-			queued = inv.enqueue_for_item("INV-TEE", self.warehouse, "Stock Ledger Entry", "SLE-1")
+			queued = inv.enqueue_for_item(self.item_code, self.warehouse, "Stock Ledger Entry", "SLE-1")
 
 		self.assertEqual(queued, 1)
-		rows = frappe.get_all("Shopify Sync Queue", filters={"operation": "inventory"}, fields=["dedupe_key"])
+		rows = frappe.get_all(
+			"Shopify Sync Queue",
+			filters={"store": self.store, "operation": "inventory"},
+			fields=["dedupe_key"],
+		)
 		self.assertEqual(len(rows), 1)
-		self.assertEqual(rows[0].dedupe_key, f"inventory:{self.store}:INV-TEE:{LOCATION}")
+		self.assertEqual(rows[0].dedupe_key, f"inventory:{self.store}:{self.item_code}:{LOCATION}")
 
 	def test_repeated_movements_coalesce_into_one_row(self):
 		"""The acceptance criterion: a 20-line invoice is one row per item, not twenty calls."""
 		with patch.object(engine, "schedule_drain"):
 			for i in range(20):
-				inv.enqueue_for_item("INV-TEE", self.warehouse, "Stock Ledger Entry", f"SLE-{i}")
+				inv.enqueue_for_item(self.item_code, self.warehouse, "Stock Ledger Entry", f"SLE-{i}")
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "inventory"}), 1)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "inventory"}), 1
+		)
 
 	def test_unmapped_item_costs_nothing(self):
 		"""Most movements in a large catalogue touch items Shopify never heard of."""
@@ -126,13 +134,13 @@ class TestTriggers(InventoryTestCase):
 			queued = inv.enqueue_for_item("NOT-ON-SHOPIFY-AT-ALL", self.warehouse, "SLE", "x")
 
 		self.assertEqual(queued, 0)
-		self.assertEqual(frappe.db.count("Shopify Sync Queue"), 0)
+		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"store": self.store}), 0)
 
 	def test_unmapped_warehouse_does_not_queue(self):
 		if not self.other_warehouse:
 			self.skipTest("site has only one warehouse")
 		with patch.object(engine, "schedule_drain"):
-			queued = inv.enqueue_for_item("INV-TEE", self.other_warehouse, "SLE", "x")
+			queued = inv.enqueue_for_item(self.item_code, self.other_warehouse, "SLE", "x")
 		self.assertEqual(queued, 0)
 
 	def test_sync_inventory_off_does_not_queue(self):
@@ -140,7 +148,7 @@ class TestTriggers(InventoryTestCase):
 		frappe.clear_cache(doctype="Shopify Store")
 		try:
 			with patch.object(engine, "schedule_drain"):
-				queued = inv.enqueue_for_item("INV-TEE", self.warehouse, "SLE", "x")
+				queued = inv.enqueue_for_item(self.item_code, self.warehouse, "SLE", "x")
 			self.assertEqual(queued, 0)
 		finally:
 			frappe.db.set_value("Shopify Store", self.store, "sync_inventory", 1)
@@ -151,16 +159,20 @@ class TestTriggers(InventoryTestCase):
 		doc = frappe._dict(
 			doctype="Sales Order",
 			name="SO-TEST",
-			items=[frappe._dict(item_code="INV-TEE", warehouse=self.warehouse)],
+			items=[frappe._dict(item_code=self.item_code, warehouse=self.warehouse)],
 			set_warehouse=self.warehouse,
 			get=lambda key, default=None: (
-				[frappe._dict(item_code="INV-TEE", warehouse=self.warehouse)] if key == "items" else default
+				[frappe._dict(item_code=self.item_code, warehouse=self.warehouse)]
+				if key == "items"
+				else default
 			),
 		)
 		with patch.object(engine, "schedule_drain"):
 			inv.on_reservation_change(doc)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "inventory"}), 1)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "inventory"}), 1
+		)
 
 
 class TestDriftDetection(InventoryTestCase):
@@ -168,7 +180,7 @@ class TestDriftDetection(InventoryTestCase):
 
 	def payload(self, available):
 		link = frappe.db.get_value(
-			"Shopify Item Link", {"store": self.store, "item_code": "INV-TEE"}, "inventory_item_gid"
+			"Shopify Item Link", {"store": self.store, "item_code": self.item_code}, "inventory_item_gid"
 		)
 		return {
 			"inventory_item_id": link.split("/")[-1],
@@ -177,7 +189,7 @@ class TestDriftDetection(InventoryTestCase):
 		}
 
 	def set_bin(self, actual, reserved=0):
-		name = frappe.db.get_value("Bin", {"item_code": "INV-TEE", "warehouse": self.warehouse}, "name")
+		name = frappe.db.get_value("Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "name")
 		frappe.db.set_value("Bin", name, {"actual_qty": actual, "reserved_qty": reserved})
 
 	def test_matching_levels_report_no_drift(self):
@@ -193,7 +205,9 @@ class TestDriftDetection(InventoryTestCase):
 		self.assertTrue(result["drift"])
 		self.assertEqual(result["erpnext"], 50)
 		self.assertEqual(result["shopify"], 42)
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "inventory"}), 1)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "inventory"}), 1
+		)
 
 	def test_erpnext_stock_is_never_written(self):
 		"""Writing ERPNext stock from Shopify creates a loop with no stable fixed point."""
@@ -201,18 +215,85 @@ class TestDriftDetection(InventoryTestCase):
 		with patch.object(engine, "schedule_drain"):
 			drift.detect_drift(self.store, self.payload(42))
 
-		self.assertEqual(inv.available_quantity("INV-TEE", self.warehouse), 50)
+		self.assertEqual(inv.available_quantity(self.item_code, self.warehouse), 50)
 
 	def test_drift_is_not_counted_while_our_own_push_is_pending(self):
 		"""The notification is usually the echo of our own last write. Counting it would
 		inflate the metric that tells operators when something is genuinely wrong."""
 		self.set_bin(50)
 		with patch.object(engine, "schedule_drain"):
-			engine.enqueue_sync(self.store, "inventory", f"inventory:{self.store}:INV-TEE:{LOCATION}")
+			engine.enqueue_sync(
+				self.store, "inventory", f"inventory:{self.store}:{self.item_code}:{LOCATION}"
+			)
 			result = drift.detect_drift(self.store, self.payload(42))
 
 		self.assertFalse(result["drift"])
 		self.assertIn("already pending", result["reason"])
+
+	def _held_row(self):
+		"""The correction detect_drift holds back after a website sale."""
+		self.set_bin(50)
+		with patch.object(engine, "schedule_drain"):
+			result = drift.detect_drift(self.store, self.payload(42))
+		self.assertTrue(result["queued"], "the drift should have queued a correction")
+		row = frappe.db.get_value(
+			"Shopify Sync Queue", result["queued"], ["name", "next_attempt_at", "attempts"], as_dict=True
+		)
+		self.assertGreater(row.next_attempt_at, frappe.utils.now_datetime(), "it should be held")
+		return row
+
+	def test_a_real_stock_movement_is_not_held_behind_a_drift_correction(self):
+		"""Measured on the test site: 2 min 16 s for a cancelled order to reach Shopify.
+
+		A counter sale or an order closing coalesces into the held drift row and used to wait
+		with it until the next once-a-minute sweep. A real movement means ERPNext's figure has
+		just changed, which is exactly when the push is wanted.
+		"""
+		row = self._held_row()
+		with patch.object(engine, "schedule_drain") as drained:
+			queued = engine.enqueue_sync(
+				self.store, "inventory", f"inventory:{self.store}:{self.item_code}:{LOCATION}"
+			)
+
+		self.assertIsNone(queued, "it should coalesce into the held row, not add a second")
+		self.assertLessEqual(
+			frappe.db.get_value("Shopify Sync Queue", row.name, "next_attempt_at"),
+			frappe.utils.now_datetime(),
+			"the real movement was left waiting behind the drift hold",
+		)
+		drained.assert_called_once_with(self.store)
+
+	def test_a_drift_notice_does_not_release_a_hold(self):
+		"""A second correction must not undo the first one's wait, or the hold protects nothing."""
+		row = self._held_row()
+		with patch.object(engine, "schedule_drain"):
+			engine.enqueue_sync(
+				self.store,
+				"inventory",
+				f"inventory:{self.store}:{self.item_code}:{LOCATION}",
+				release_hold=False,
+			)
+
+		self.assertEqual(
+			frappe.db.get_value("Shopify Sync Queue", row.name, "next_attempt_at"), row.next_attempt_at
+		)
+
+	def test_a_push_backing_off_after_a_failure_keeps_its_backoff(self):
+		"""Only attempts = 0 is a hold. A row that failed is backing off on purpose."""
+		row = self._held_row()
+		frappe.db.set_value("Shopify Sync Queue", row.name, "attempts", 2, update_modified=False)
+
+		with patch.object(engine, "schedule_drain") as drained:
+			engine.enqueue_sync(
+				self.store, "inventory", f"inventory:{self.store}:{self.item_code}:{LOCATION}"
+			)
+
+		self.assertEqual(
+			frappe.db.get_value("Shopify Sync Queue", row.name, "next_attempt_at"),
+			row.next_attempt_at,
+			"a row backing off after a failure had its backoff cut short",
+		)
+		drained.assert_not_called()
 
 	def test_unmapped_inventory_item_is_skipped(self):
 		result = drift.detect_drift(
@@ -244,7 +325,7 @@ class TestHooksFireEndToEnd(InventoryTestCase):
 			entry.company = self.store_doc.company
 			entry.append(
 				"items",
-				{"item_code": "INV-TEE", "qty": 5, "t_warehouse": self.warehouse, "basic_rate": 10},
+				{"item_code": self.item_code, "qty": 5, "t_warehouse": self.warehouse, "basic_rate": 10},
 			)
 			entry.insert(ignore_permissions=True)
 			entry.submit()
@@ -255,7 +336,7 @@ class TestHooksFireEndToEnd(InventoryTestCase):
 			fields=["dedupe_key", "ref_doctype"],
 		)
 		self.assertEqual(len(rows), 1, "submitting a Stock Entry must queue exactly one push")
-		self.assertEqual(rows[0].dedupe_key, f"inventory:{self.store}:INV-TEE:{LOCATION}")
+		self.assertEqual(rows[0].dedupe_key, f"inventory:{self.store}:{self.item_code}:{LOCATION}")
 		self.assertEqual(rows[0].ref_doctype, "Stock Ledger Entry")
 
 	def test_the_stock_movement_hook_is_registered(self):

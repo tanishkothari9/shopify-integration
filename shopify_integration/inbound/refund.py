@@ -33,6 +33,11 @@ from frappe.utils import cint, cstr, flt
 
 from shopify_integration.api.client import ShopifyClient, load_query
 from shopify_integration.catalogue.echo import inbound_write, mark
+from shopify_integration.inbound.order import (
+	TestOrderNotBooked,
+	guard_test_order,
+	mark_test_order,
+)
 from shopify_integration.inbound.webhook import payload_of
 from shopify_integration.utils.money import ZERO, from_document, quantize, to_float, totals_match
 from shopify_integration.utils.taxes import (
@@ -76,6 +81,8 @@ def on_refund_create(event_log: str):
 				result=_describe(result),
 			)
 		return result
+	except TestOrderNotBooked as verdict:
+		return verdict.record(log)
 	except Exception:
 		log.mark_error(frappe.get_traceback())
 		raise
@@ -102,7 +109,13 @@ def fetch_refund(store: str, payload: dict) -> dict | None:
 
 	client = ShopifyClient.for_store(store)
 	data = client.execute(load_query("refund_by_id"), {"id": gid}, cost_hint=15)
-	return data.get("refund")
+	refund = data.get("refund")
+	if refund:
+		# Booked only where its order would have been. The refund of test order #1001 made a
+		# credit note and a return in the live books, against an order that should never
+		# have been there.
+		guard_test_order(store, refund.get("order") or {})
+	return refund
 
 
 # --------------------------------------------------------------------------------------
@@ -172,6 +185,7 @@ def create_credit_note(store_doc, refund: dict) -> dict:
 	credit_note = _build_return_invoice(store_doc, refund, invoice_name, quantities, side)
 	delivery_return = _restock(store_doc, refund, order_gid, quantities)
 	payment = _reverse_payment(store_doc, credit_note, refund, side)
+	reconcile_warning = reconcile_refund(payment, credit_note) if payment else None
 	settled, settle_warning = _settle_safely(store_doc, refund)
 
 	result = {
@@ -180,8 +194,9 @@ def create_credit_note(store_doc, refund: dict) -> dict:
 		"payment_entry": payment,
 		"closed_sales_order": settled,
 	}
-	if settle_warning:
-		result["warning"] = settle_warning
+	warnings = [warning for warning in (reconcile_warning, settle_warning) if warning]
+	if warnings:
+		result["warning"] = "; ".join(warnings)
 	return result
 
 
@@ -416,6 +431,50 @@ def _shrink_to_what_is_owed(store_doc, name: str, owed: dict[str, int]) -> str |
 	return name
 
 
+def close_when_the_rest_has_shipped(store_doc, order: dict) -> str | None:
+	"""Close an order whose refunded units could not be taken off it, once the rest ships.
+
+	Refund part of an order before it ships and ERPNext will not shorten the line -- it is
+	already invoiced in full -- so the refunded units go on reserving stock. Until now the
+	event log asked somebody to close the order by hand, and until they did, the website
+	showed those pieces as unavailable.
+
+	The moment to do it is the last shipment: Shopify then says nothing more is coming, and
+	whatever ERPNext still shows as undelivered can only be what was refunded. Only after a
+	refund, so an order whose undelivered line is a delivery that genuinely went wrong is
+	left open for a person rather than closed over the top of it.
+	"""
+	order_gid = order.get("id")
+	name = frappe.db.get_value(
+		"Sales Order",
+		{"shopify_store": store_doc.name, "shopify_order_gid": order_gid, "docstatus": 1},
+		"name",
+	)
+	if not name or frappe.db.get_value("Sales Order", name, "status") in ("Closed", "Completed"):
+		return None
+
+	refunded = frappe.db.exists(
+		"Sales Invoice",
+		{"shopify_store": store_doc.name, "shopify_order_gid": order_gid, "is_return": 1, "docstatus": 1},
+	)
+	if not refunded:
+		return None
+
+	owed, unidentified = owed_by_item(store_doc, order)
+	if unidentified or any(owed.values()):
+		return None
+
+	with inbound_write():
+		sales_order = frappe.get_doc("Sales Order", name)
+		mark(sales_order)
+		sales_order.update_status("Closed")
+	_push_released_stock(store_doc, name)
+	frappe.logger("shopify_integration").info(
+		f"{name}: closed once the rest shipped, releasing the units refunded before delivery"
+	)
+	return name
+
+
 def _push_released_stock(store_doc, sales_order: str) -> None:
 	"""Tell Shopify the units are sellable again.
 
@@ -549,6 +608,7 @@ def _build_return_invoice(store_doc, refund: dict, invoice_name: str, quantities
 		credit_note = make_return_doc("Sales Invoice", invoice_name)
 		credit_note.shopify_store = store_doc.name
 		credit_note.shopify_refund_gid = refund["id"]
+		mark_test_order(credit_note, refund.get("order"))
 		# Also record the order. Without it a credit note is findable only by its refund, so
 		# cancelling an order never finds it -- and ERPNext then refuses to cancel the invoice
 		# the credit note points at, leaving the whole order uncancellable.
@@ -955,6 +1015,7 @@ def _return_against(
 		doc = make_return_doc("Delivery Note", delivery_note)
 		doc.shopify_store = store_doc.name
 		doc.shopify_order_gid = order_gid
+		mark_test_order(doc, refund.get("order"))
 		doc.set_posting_time = 1
 		# The time matters as much as the date here. ``make_return_doc`` copies the original
 		# Delivery Note's posting time, so a same-day return would claim to have happened at the
@@ -1031,19 +1092,17 @@ def _reverse_payment(store_doc, credit_note: str, refund: dict, side: str) -> st
 	"""A reversing Payment Entry, when money genuinely went back.
 
 	Booked **on account** -- a Pay to the customer with no reference row -- because ERPNext
-	will not allocate a payment against a credit note. Its outstanding is negative, and both
-	signs are refused: a negative allocation leaves debit and credit unequal, and a positive
-	one trips "Allocated Amount cannot be greater than outstanding amount". Receive is
-	refused outright against a negative outstanding. Every combination was tried against a
-	real site; only this one submits.
+	will not allocate a payment against a credit note at the moment it is made. Its
+	outstanding is negative, and both signs are refused: a negative allocation leaves debit
+	and credit unequal, and a positive one trips "Allocated Amount cannot be greater than
+	outstanding amount". Receive is refused outright against a negative outstanding. Every
+	combination was tried against a real site; only this one submits.
 
-	The books are right either way. The credit note credits Debtors and this debits Debtors,
-	so the customer's balance nets to zero and the cash leaves. What is missing is only the
-	*link* between the two documents, which Payment Reconciliation exists to make and which
-	affects the ageing view rather than any balance. The credit note is named in the remarks
-	so whoever reconciles knows what this pays.
+	The link is made straight afterwards, by `reconcile_refund`, the way Payment
+	Reconciliation makes it -- which is the only route ERPNext offers between these two.
 	"""
-	if not store_doc.cash_bank_account:
+	account, mode_of_payment = refund_account(store_doc, credit_note, refund)
+	if not account:
 		return None
 
 	amount = refunded_amount(refund, side)
@@ -1059,7 +1118,10 @@ def _reverse_payment(store_doc, credit_note: str, refund: dict, side: str) -> st
 		entry.set("references", [])
 		entry.reference_no = cstr((refund.get("order") or {}).get("name")) or credit_note
 		entry.reference_date = frappe.db.get_value("Sales Invoice", credit_note, "posting_date")
-		entry.paid_from = store_doc.cash_bank_account
+		if mode_of_payment:
+			entry.mode_of_payment = mode_of_payment
+		entry.paid_from = account
+		mark_test_order(entry, refund.get("order"))
 
 		# What actually left the bank, which is not always the whole credit note: a 5,000
 		# refund settled as 2,000 to the card and 3,000 in store credit moves 2,000. Paying
@@ -1076,6 +1138,143 @@ def _reverse_payment(store_doc, credit_note: str, refund: dict, side: str) -> st
 		entry.submit()
 
 	return entry.name
+
+
+def refund_account(store_doc, credit_note: str, refund: dict) -> tuple[str | None, str | None]:
+	"""(account, mode of payment) the refund leaves from: where the money originally came in.
+
+	Not the Cash / Bank Account. A refund of a cash-on-delivery order paid out of the
+	Razorpay account would leave Razorpay short and the courier account long, and neither
+	would ever match its statement.
+
+	The original receipt decides when there is one account behind it. An order paid through
+	two gateways has two, and then the gateway the refund itself went back through says
+	which -- and only after that the store's default.
+	"""
+	from shopify_integration.inbound.order import payment_account
+
+	original = frappe.db.get_value("Sales Invoice", credit_note, "return_against")
+	if original:
+		receipts = frappe.db.sql(
+			"""SELECT DISTINCT pe.paid_to, pe.mode_of_payment
+			   FROM `tabPayment Entry` pe
+			   JOIN `tabPayment Entry Reference` ref ON ref.parent = pe.name
+			   WHERE ref.reference_doctype = 'Sales Invoice'
+			     AND ref.reference_name = %s
+			     AND pe.payment_type = 'Receive'
+			     AND pe.docstatus = 1""",
+			original,
+			as_dict=True,
+		)
+		if len({row.paid_to for row in receipts}) == 1:
+			return receipts[0].paid_to, receipts[0].mode_of_payment or None
+
+	gateways = [
+		node.get("gateway")
+		for node in ((refund.get("transactions") or {}).get("nodes") or [])
+		if node.get("gateway")
+	]
+	return payment_account(store_doc, gateways)
+
+
+def reconcile_refund(payment: str, credit_note: str) -> str | None:
+	"""Link the refund payment to its credit note, as Payment Reconciliation would.
+
+	Without this both documents stayed open on the customer: the credit note at a negative
+	outstanding and the payment with an unallocated amount, until an accountant ran Payment
+	Reconciliation by hand for every website refund. Outstanding and ageing reports were
+	wrong in the meantime, even though the customer's balance itself was right.
+
+	ERPNext's own reconciliation document is driven here rather than its ledger entries
+	written by hand: it is the code that knows how to post against a credit note, and any
+	shortcut around it would be a second, subtly different accounting engine.
+
+	Returns None when the two are linked, or a warning naming both documents when ERPNext
+	will not -- never an exception. The refund itself has already been booked correctly, and
+	a reconciliation that fails must not take the credit note and the payment down with it.
+	A savepoint keeps a half-finished reconciliation from being committed alongside them.
+	"""
+	invoice = frappe.db.get_value(
+		"Sales Invoice", credit_note, ["company", "customer", "debit_to"], as_dict=True
+	)
+	if not invoice:
+		return None
+
+	def refused(reason: str) -> str:
+		warning = _(
+			"Refund payment {0} could not be reconciled with credit note {1}: {2}. Both are "
+			"booked correctly; reconcile them in Payment Reconciliation so the credit note and "
+			"the payment stop showing as open."
+		).format(payment, credit_note, reason)
+		frappe.logger("shopify_integration").warning(warning)
+		return warning
+
+	save_point = "shopify_refund_reconcile"
+	frappe.db.savepoint(save_point)
+	try:
+		recon = frappe.get_doc(
+			{
+				"doctype": "Payment Reconciliation",
+				"company": invoice.company,
+				"party_type": "Customer",
+				"party": invoice.customer,
+				"receivable_payable_account": invoice.debit_to,
+			}
+		)
+		recon.get_unreconciled_entries()
+
+		# The credit note is on the payments side -- it is a credit to the customer -- and the
+		# refund on the invoices side, being a debit to them that nothing has settled yet.
+		credit = next(
+			(
+				row
+				for row in recon.payments
+				if row.reference_type == "Sales Invoice" and row.reference_name == credit_note
+			),
+			None,
+		)
+		debit = next(
+			(
+				row
+				for row in recon.invoices
+				if row.invoice_type == "Payment Entry" and row.invoice_number == payment
+			),
+			None,
+		)
+		if not credit or not debit:
+			_rollback_to(save_point)
+			return refused(
+				_("ERPNext did not list {0} as open").format(credit_note if not credit else payment)
+			)
+
+		recon.allocate_entries(frappe._dict(payments=[credit.as_dict()], invoices=[debit.as_dict()]))
+		with inbound_write():
+			recon.reconcile()
+	except Exception as exc:
+		_rollback_to(save_point)
+		return refused(cstr(exc) or exc.__class__.__name__)
+	finally:
+		# Its "Successfully Reconciled" would otherwise sit in the message log of a webhook job.
+		frappe.clear_messages()
+
+	frappe.db.release_savepoint(save_point)
+	return None
+
+
+def _rollback_to(save_point: str) -> None:
+	"""Undo back to the savepoint, if it is still there to undo to.
+
+	ERPNext may have rolled the whole transaction back itself on the way out, taking the
+	savepoint with it; asking for it then raises from inside the handler that is trying to
+	recover, and the original reason is lost.
+	"""
+	try:
+		frappe.db.rollback(save_point=save_point)
+	except Exception:
+		frappe.logger("shopify_integration").warning(
+			f"Savepoint {save_point} was already gone when the reconciliation was undone.",
+			exc_info=True,
+		)
 
 
 def _itemised_refund_total(refund: dict, side: str, inclusive: bool) -> Decimal:

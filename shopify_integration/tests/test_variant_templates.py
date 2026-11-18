@@ -46,6 +46,7 @@ class TemplateCase(FrappeTestCase):
 
 	def setUp(self):
 		self.made = []
+		self.sizes: dict[str, str] = {}
 		self.addCleanup(self._clean)
 
 	def _clean(self):
@@ -106,6 +107,9 @@ class TemplateCase(FrappeTestCase):
 		with_hsn(template)
 		template.flags.ignore_mandatory = True
 		template.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked
+		# for, and each variant's `variant_of` must point at the real template.
+		code = template.name
 		self.made.append(("Item", code))
 
 		children = []
@@ -119,8 +123,9 @@ class TemplateCase(FrappeTestCase):
 			with_hsn(child)
 			child.flags.ignore_mandatory = True
 			child.insert(ignore_permissions=True)
-			self.made.append(("Item", child_code))
-			children.append(child_code)
+			self.made.append(("Item", child.name))
+			children.append(child.name)
+			self.sizes[child.name] = size
 
 		frappe.db.commit()
 		return code, children
@@ -136,22 +141,39 @@ class TemplateCase(FrappeTestCase):
 			"vendor": "",
 			"options": [
 				{"name": COLOUR, "values": ["Beige"]},
-				{"name": SIZE, "values": [c.rsplit("-", 1)[-1] for c in children]},
+				{"name": SIZE, "values": [self._size(c) for c in children]},
 			],
 			"variants": [
 				{
 					"id": f"gid://shopify/ProductVariant/{code}",
 					"sku": code,
-					"title": code.rsplit("-", 1)[-1],
+					"title": self._size(code),
 					"selectedOptions": [
 						{"name": COLOUR, "value": "Beige"},
-						{"name": SIZE, "value": code.rsplit("-", 1)[-1]},
+						{"name": SIZE, "value": self._size(code)},
 					],
 					"inventoryItem": {"id": f"gid://shopify/InventoryItem/{code}", "measurement": {}},
 				}
 				for code in children
 			],
 		}
+
+	def _size(self, code: str) -> str:
+		"""The size a variant was made in. Not read off its code: a site naming items by series
+		gives the variant a name that says nothing about its size."""
+		return self.sizes.get(code) or code.rsplit("-", 1)[-1]
+
+	def _forget_product(self, product: str) -> None:
+		"""Whatever a mapping that should have been refused wrote, so a failure here cannot
+		leave a range behind for the next run to find."""
+		for link in frappe.get_all(
+			"Shopify Item Link",
+			filters={"store": self.store, "product_gid": product},
+			fields=["name", "template_item"],
+		):
+			if link.template_item:
+				self.made.append(("Item", link.template_item))
+			self.made.append(("Shopify Item Link", link.name))
 
 	def _bare_item(self, prefix: str) -> str:
 		"""A plain Item, for standing in as the twin template a bad echo invented."""
@@ -165,6 +187,8 @@ class TemplateCase(FrappeTestCase):
 		with_hsn(doc)
 		doc.flags.ignore_mandatory = True
 		doc.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		code = doc.name
 		self.made.append(("Item", code))
 		frappe.db.commit()
 		return code
@@ -222,13 +246,16 @@ class TestRecognisingOurOwnRange(TemplateCase):
 		"""The guard must not stop a range this shop really does not have."""
 		payload = self._payload(["ZZ-NOTOURS-A", "ZZ-NOTOURS-B"], product="gid://shopify/Product/new")
 		result = write_product_mapping(self.store, payload)
-		for code in ("ZZ-NOTOURS-A", "ZZ-NOTOURS-B"):
-			self.made.append(("Item", code))
+		links = frappe.get_all(
+			"Shopify Item Link",
+			filters={"store": self.store, "product_gid": "gid://shopify/Product/new"},
+			fields=["name", "item_code"],
+		)
+		for link in links:
+			self.made.append(("Item", link.item_code))
 		self.made.append(("Item", result["template"]))
-		for name in frappe.get_all(
-			"Shopify Item Link", filters={"store": self.store, "product_gid": "gid://shopify/Product/new"}, pluck="name"
-		):
-			self.made.append(("Shopify Item Link", name))
+		for link in links:
+			self.made.append(("Shopify Item Link", link.name))
 		self.assertTrue(frappe.db.exists("Item", result["template"]))
 
 	def test_skus_we_already_sell_but_cannot_place_are_refused(self):
@@ -245,9 +272,10 @@ class TestRecognisingOurOwnRange(TemplateCase):
 			with_hsn(doc)
 			doc.flags.ignore_mandatory = True
 			doc.insert(ignore_permissions=True)
-			self.made.append(("Item", code))
-			codes.append(code)
+			self.made.append(("Item", doc.name))
+			codes.append(doc.name)
 		frappe.db.commit()
+		self.addCleanup(self._forget_product, "gid://shopify/Product/clash")
 
 		with self.assertRaises(frappe.ValidationError):
 			write_product_mapping(self.store, self._payload(codes, product="gid://shopify/Product/clash"))

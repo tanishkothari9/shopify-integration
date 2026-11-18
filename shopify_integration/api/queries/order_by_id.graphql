@@ -21,6 +21,8 @@ query order($id: ID!) {
     currencyCode
     taxesIncluded
     displayFinancialStatus
+    # Which gateway took the money, so it can be booked into that gateway's own account.
+    paymentGatewayNames
     displayFulfillmentStatus
 
     totalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
@@ -56,6 +58,10 @@ query order($id: ID!) {
         id
         title
         quantity
+        # What is left after refunds, and what has not shipped. Together they say whether
+        # anything more is coming -- which decides when a partly refunded order can close.
+        currentQuantity
+        unfulfilledQuantity
         sku
         taxable
         variant { id }

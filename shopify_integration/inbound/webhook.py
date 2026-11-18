@@ -230,6 +230,106 @@ def retry_failed_events(limit: int = 50) -> int:
 	return queued
 
 
+#: How long an event may sit at Queued, with no job carrying it, before it counts as lost.
+#: A worker restart takes seconds; a real backlog shows up as a job that is still queued.
+LOST_AFTER_MINUTES = 15
+
+#: Every job id that can be carrying an event log, as each enqueue site names it: the
+#: webhook receiver, the retry sweep and its Retry button, and the nightly reconcile's replays.
+EVENT_JOB_IDS = ("shopify_webhook::{}", "shopify_webhook_retry::{}", "shopify_replay::{}")
+
+
+def _carried_by_a_job(event_log: str) -> bool | None:
+	"""Whether a live job is carrying this event. None if the queue cannot be asked."""
+	from frappe.utils.background_jobs import is_job_enqueued
+
+	try:
+		return any(is_job_enqueued(pattern.format(event_log)) for pattern in EVENT_JOB_IDS)
+	except Exception:
+		frappe.logger("shopify_integration").warning(
+			f"Could not ask the queue about {event_log}; leaving it.", exc_info=True
+		)
+		return None
+
+
+def requeue_lost_events(limit: int = 50) -> int:
+	"""Run again the events whose job was lost before it ran.
+
+	The receiver logs an event as Queued and hands it to a job. If the workers restart or
+	crash in between, the job is gone and the log says Queued for ever: the sweep above only
+	looks at Error, and the nightly reconcile only replays orders that are missing entirely.
+	So a dropped `orders/paid`, `orders/fulfilled`, `orders/cancelled` or `refunds/create`
+	was never processed -- the invoice stayed unpaid or the refund was never booked -- and
+	nothing told anybody.
+
+	Only after `LOST_AFTER_MINUTES`, and only once the queue confirms no job carries it, so
+	an event that is merely waiting its turn behind a busy queue is never run twice. Each
+	pick-up counts as an attempt, and one that has used them all is left visibly in Error
+	rather than retried for ever.
+	"""
+	from frappe.utils import add_to_date
+
+	from shopify_integration.shopify_integration.doctype.shopify_event_log.shopify_event_log import (
+		ShopifyEventLog,
+	)
+
+	cutoff = add_to_date(now_datetime(), minutes=-LOST_AFTER_MINUTES, as_datetime=True)
+	stale = frappe.get_all(
+		"Shopify Event Log",
+		filters={"status": "Queued", "creation": ["<", cutoff]},
+		fields=["name", "topic", "attempts"],
+		order_by="creation asc",
+		limit=limit,
+	)
+
+	requeued = 0
+	for row in stale:
+		if _carried_by_a_job(row.name) is not False:
+			# Still in the queue -- or the queue could not be asked, which is no reason to
+			# risk running the same event twice.
+			continue
+
+		handler = TOPIC_HANDLERS.get(row.topic)
+		attempts = (row.attempts or 0) + 1
+		if not handler or attempts >= ShopifyEventLog.MAX_ATTEMPTS:
+			frappe.db.set_value(
+				"Shopify Event Log",
+				row.name,
+				{
+					"status": "Error",
+					"attempts": attempts,
+					"next_attempt_at": None,
+					"traceback": (
+						f"Lost: this event was queued but its job never ran, and it was picked "
+						f"up again {attempts} time(s) without finishing. Press Retry once the "
+						f"workers are healthy."
+						if handler
+						else f"Lost, and there is no handler for {row.topic} to run it with."
+					),
+				},
+				update_modified=False,
+			)
+			continue
+
+		frappe.db.set_value("Shopify Event Log", row.name, {"attempts": attempts}, update_modified=False)
+		frappe.enqueue(
+			run_handler,
+			queue="default",
+			job_id=f"shopify_webhook_retry::{row.name}",
+			deduplicate=True,
+			enqueue_after_commit=True,
+			event_log=row.name,
+			handler=handler,
+		)
+		frappe.logger("shopify_integration").warning(
+			f"Re-queued {row.topic} event {row.name}: its job was lost before it ran (attempt {attempts})."
+		)
+		requeued += 1
+
+	frappe.db.commit()
+	return requeued
+
+
 def _log_event(*, store: str, webhook_id: str, topic: str, raw_body: bytes, status: str) -> str:
 	"""Persist the raw payload. Returns the Shopify Event Log name.
 

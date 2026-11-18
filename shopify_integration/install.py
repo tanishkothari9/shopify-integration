@@ -98,6 +98,15 @@ CUSTOM_FIELDS = {
 			"read_only": 1,
 			"no_copy": 1,
 		},
+		{
+			"fieldname": "shopify_test_order",
+			"fieldtype": "Check",
+			"label": "Shopify Test Order",
+			"insert_after": "shopify_order_number",
+			"read_only": 1,
+			"default": "0",
+			"description": "Made from an order Shopify marks as a test -- the Bogus Gateway or a payment provider in test mode. No real money moved. Filter on this to find and reverse every document a test order produced.",
+		},
 	],
 	"Sales Invoice": [
 		{
@@ -131,6 +140,26 @@ CUSTOM_FIELDS = {
 			"read_only": 1,
 			"no_copy": 1,
 		},
+		{
+			"fieldname": "shopify_test_order",
+			"fieldtype": "Check",
+			"label": "Shopify Test Order",
+			"insert_after": "shopify_refund_gid",
+			"read_only": 1,
+			"default": "0",
+			"description": "Made from an order Shopify marks as a test -- the Bogus Gateway or a payment provider in test mode. No real money moved. Filter on this to find and reverse every document a test order produced.",
+		},
+	],
+	"Payment Entry": [
+		{
+			"fieldname": "shopify_test_order",
+			"fieldtype": "Check",
+			"label": "Shopify Test Order",
+			"insert_after": END_OF_FORM,
+			"read_only": 1,
+			"default": "0",
+			"description": "Made from an order Shopify marks as a test -- the Bogus Gateway or a payment provider in test mode. No real money moved.",
+		},
 	],
 	"Delivery Note": [
 		{
@@ -163,6 +192,15 @@ CUSTOM_FIELDS = {
 			"insert_after": "shopify_order_gid",
 			"read_only": 1,
 			"no_copy": 1,
+		},
+		{
+			"fieldname": "shopify_test_order",
+			"fieldtype": "Check",
+			"label": "Shopify Test Order",
+			"insert_after": "shopify_fulfillment_gid",
+			"read_only": 1,
+			"default": "0",
+			"description": "Made from an order Shopify marks as a test -- the Bogus Gateway or a payment provider in test mode. No real money moved. Filter on this to find and reverse every document a test order produced.",
 		},
 	],
 	"Item": [

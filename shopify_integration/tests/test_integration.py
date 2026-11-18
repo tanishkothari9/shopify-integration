@@ -63,6 +63,60 @@ def with_hsn(item):
 	return item
 
 
+def a_test_store() -> str:
+	"""A store that belongs to the tests, made if there is none yet.
+
+	Never "the first store": on a working site that is the real shop, and a test that writes
+	logs, queue rows or settings to it does so for real.
+	"""
+	if frappe.db.exists("Shopify Store", "Test Store A"):
+		return "Test Store A"
+	return make_store("Test Store A", "test-a.myshopify.com", SECRET_A)
+
+
+def publish_only_to(case, *stores: str) -> None:
+	"""Keep a test's publishing on its own stores for the rest of the test.
+
+	An item ticked Publish to Shopify is queued for every enabled store that takes new items.
+	On a working site that includes the real shop, and the drain that follows would put the
+	test's item on it. Only outbound.product reaches stores an item is not linked to; prices,
+	stock and collections follow the item's links, which for a test item are test stores.
+	"""
+	from shopify_integration.outbound import product
+
+	real = product.enqueue_sync
+
+	def enqueue_for_test_stores(store, *args, **kwargs):
+		return real(store, *args, **kwargs) if store in stores else None
+
+	patcher = patch.object(product, "enqueue_sync", enqueue_for_test_stores)
+	patcher.start()
+	case.addCleanup(patcher.stop)
+
+
+def fixture_item(code: str, cleanup, **fields) -> str:
+	"""The Item a test means by `code`: the site's own if it has one, else made and then
+	removed through `cleanup` (a test's addCleanup or a class's addClassCleanup).
+
+	Use the name this returns, never `code`. A site naming items by series ignores the code
+	asked for, so the item made here is called STO-ITEM-... and `code` names nothing.
+	"""
+	if frappe.db.exists("Item", code):
+		return code
+	item = frappe.new_doc("Item")
+	item.item_code = item.item_name = code
+	item.item_group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
+	item.stock_uom = "Nos"
+	item.update(fields)
+	with_hsn(item)
+	item.insert(ignore_permissions=True)
+	frappe.db.commit()
+	# Registered first so it runs last: the delete has to be committed to outlast the run.
+	cleanup(frappe.db.commit)
+	cleanup(frappe.delete_doc, "Item", item.name, force=True, ignore_permissions=True)
+	return item.name
+
+
 def ensure_company() -> str:
 	"""Create a Company if the site has none.
 
@@ -179,8 +233,11 @@ class TestWebhookReceiver(FrappeTestCase):
 		cls.store_b = make_store("Test Store B", "test-b.myshopify.com", SECRET_B)
 
 	def setUp(self):
-		frappe.db.delete("Shopify Event Log")
-		frappe.db.delete("Shopify Sync Queue")
+		# The test stores' rows only. On a working site the event log is the record of what
+		# Shopify sent and the queue is work waiting to go out; neither is a test's to empty.
+		stores = {"store": ["in", [self.store_a, self.store_b]]}
+		frappe.db.delete("Shopify Event Log", stores)
+		frappe.db.delete("Shopify Sync Queue", stores)
 		frappe.db.commit()
 
 	# Also on the way out: the receiver commits what it logs, so clearing only on the way in
@@ -362,7 +419,7 @@ class TestSyncQueue(FrappeTestCase):
 		cls.store_b = make_store("Test Store B", "test-b.myshopify.com", SECRET_B)
 
 	def setUp(self):
-		frappe.db.delete("Shopify Sync Queue")
+		frappe.db.delete("Shopify Sync Queue", {"store": ["in", [self.store_a, self.store_b]]})
 		frappe.db.commit()
 
 	def enqueue(self, store=None, key="inventory:a:ITEM-1:loc-1", operation="inventory"):
@@ -383,7 +440,12 @@ class TestSyncQueue(FrappeTestCase):
 
 		self.assertIsNotNone(first)
 		self.assertIsNone(second)
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"state": "Pending"}), 1)
+		self.assertEqual(
+			frappe.db.count(
+				"Shopify Sync Queue", {"store": ["in", [self.store_a, self.store_b]], "state": "Pending"}
+			),
+			1,
+		)
 
 	def test_two_stores_selling_one_sku_enqueue_independently(self):
 		"""Coalescing is scoped by the store being part of the dedupe key.
@@ -397,7 +459,12 @@ class TestSyncQueue(FrappeTestCase):
 
 		self.assertIsNotNone(a)
 		self.assertIsNotNone(b)
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"state": "Pending"}), 2)
+		self.assertEqual(
+			frappe.db.count(
+				"Shopify Sync Queue", {"store": ["in", [self.store_a, self.store_b]], "state": "Pending"}
+			),
+			2,
+		)
 
 	def test_an_identical_key_across_stores_would_collide(self):
 		"""Documents the consequence of the global index: if a caller ever builds a key
@@ -458,7 +525,9 @@ class TestSyncQueue(FrappeTestCase):
 			result = engine.drain_store(self.store_a)
 
 		self.assertEqual(result["failed"], 1)
-		row = frappe.get_all("Shopify Sync Queue", fields=["state", "last_error"])[0]
+		row = frappe.get_all(
+			"Shopify Sync Queue", filters={"store": self.store_a}, fields=["state", "last_error"]
+		)[0]
 		self.assertEqual(row.state, "Failed")
 		self.assertIn("No handler registered", row.last_error)
 

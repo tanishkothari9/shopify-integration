@@ -17,6 +17,8 @@ query refund($id: ID!) {
     order {
       id
       name
+      # A refund of a test order is only booked where the test order itself was.
+      test
       displayFinancialStatus
       lineItems(first: 250) {
         nodes {

@@ -114,6 +114,23 @@ class ShopifyEventLog(Document):
 			values["next_attempt_at"] = None
 		self.db_set(values, update_modified=False)
 
+	def mark_refused(self, reason: str):
+		"""An error a person must see, and that retrying can never fix.
+
+		Error rather than Skipped, so it is counted and shown like any other failure; but with
+		no next attempt, so the sweep does not run it again every two minutes for ever. The
+		Retry button still works once the cause -- usually a setting -- has been put right.
+		"""
+		self.db_set(
+			{
+				"status": "Error",
+				"processed_on": now_datetime(),
+				"traceback": reason,
+				"next_attempt_at": None,
+			}
+		)
+		frappe.db.commit()
+
 	def mark_error(self, traceback: str):
 		"""Record a failure so it survives the rollback that follows.
 

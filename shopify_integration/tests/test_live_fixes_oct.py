@@ -7,6 +7,8 @@ from unittest.mock import patch
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from shopify_integration.tests.test_integration import a_test_store
+
 LOCATION = "gid://shopify/Location/5551"
 
 
@@ -121,7 +123,8 @@ class TestANewProductSendsWhatErpnextAlreadyHas(FrappeTestCase):
 		# These helpers commit, so the usual per-test rollback cannot undo them. A stale link
 		# is not inert either: upsert_link matches on it.
 		self.addCleanup(frappe.db.commit)
-		self.addCleanup(self._forget, code)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		self.addCleanup(self._forget, item.name)
 		return item
 
 	def _forget(self, item_code):
@@ -265,7 +268,7 @@ class TestTheQueuePayloadIsJson(FrappeTestCase):
 		from shopify_integration.outbound import collections as module
 		from shopify_integration.sync.engine import enqueue_sync
 
-		store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		store = a_test_store()
 		frappe.db.delete("Shopify Sync Queue", {"store": store, "operation": "collection"})
 		frappe.db.commit()
 

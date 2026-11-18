@@ -1,10 +1,68 @@
 frappe.ui.form.on("Shopify Store", {
+	import_test_orders(frm) {
+		frm.trigger("warn_about_test_orders");
+	},
+
+	// A test order on a real shop books money that never existed into the live accounts.
+	// The import refuses them there regardless; this is so nobody ticks the box believing
+	// it is harmless.
+	warn_about_test_orders(frm) {
+		if (!frm.doc.import_test_orders) {
+			frm.set_intro("");
+			return;
+		}
+		if (frm.doc.is_development_store) {
+			frm.set_intro(
+				__("Importing test orders: Shopify confirms this is a development store."),
+				"blue"
+			);
+			return;
+		}
+		frm.set_intro(
+			frm.doc.shopify_plan
+				? __(
+						"Import Test Orders is on, but Shopify says this shop is on the {0} plan, a real shop. Test orders will not be booked, and each one is logged as an error. Untick it.",
+						[frm.doc.shopify_plan]
+				  )
+				: __(
+						"Import Test Orders is on, and this has not been confirmed as a development store. On a real shop a test order would book a sale and a payment of money that never existed. Press Test Connection to check."
+				  ),
+			"red"
+		);
+	},
+
 	refresh(frm) {
 		frm.trigger("load_series_options");
 		frm.trigger("load_status");
 		frm.trigger("show_install_state");
+		frm.trigger("warn_about_test_orders");
 
 		if (!frm.is_new()) {
+			frm.add_custom_button(
+				__("Retry Failed Sync"),
+				() => {
+					frappe.call({
+						method:
+							"shopify_integration.shopify_integration.doctype.shopify_store.shopify_store.retry_failed_sync",
+						args: { store: frm.doc.name },
+						freeze: true,
+						callback: ({ message }) => {
+							if (!message) return;
+							frappe.msgprint({
+								title: __("Failed Sync Rows"),
+								message: __(
+									"Queued again: {0}<br>Cleared, because their item or product no longer exists: {1}<br>Already covered by a newer row: {2}",
+									[message.retried, message.cleared, message.superseded]
+								),
+								indicator: "green",
+							});
+							frm.trigger("load_status");
+						},
+					});
+				},
+				__("Shopify")
+			);
+
 			frm.add_custom_button(
 				__("Create Metafield Definitions"),
 				() => {

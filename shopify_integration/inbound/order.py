@@ -76,6 +76,8 @@ def on_order_create(event_log: str):
 		frappe.db.commit()
 		log.mark_success(ref_doctype="Sales Order", ref_docname=name)
 		return {"sales_order": name}
+	except TestOrderNotBooked as verdict:
+		return verdict.record(log)
 	except Exception:
 		log.mark_error(frappe.get_traceback())
 		raise
@@ -99,6 +101,8 @@ def on_order_paid(event_log: str):
 		frappe.db.commit()
 		log.mark_success(ref_doctype="Sales Invoice", ref_docname=result["sales_invoice"])
 		return result
+	except TestOrderNotBooked as verdict:
+		return verdict.record(log)
 	except Exception:
 		log.mark_error(frappe.get_traceback())
 		raise
@@ -119,13 +123,22 @@ def on_order_fulfilled(event_log: str):
 			return {"skipped": "order no longer exists"}
 
 		created = create_delivery_notes(store_doc, order)
+
+		from shopify_integration.inbound.refund import close_when_the_rest_has_shipped
+
+		closed = close_when_the_rest_has_shipped(store_doc, order)
 		frappe.db.commit()
+		summary = ", ".join(created) or "no fulfilment to record"
+		if closed:
+			summary += f"; closed {closed}, releasing the units refunded before it shipped"
 		log.mark_success(
 			ref_doctype="Delivery Note",
 			ref_docname=created[0] if created else None,
-			result=", ".join(created) or "no fulfilment to record",
+			result=summary,
 		)
-		return {"delivery_notes": created}
+		return {"delivery_notes": created, "closed_sales_order": closed}
+	except TestOrderNotBooked as verdict:
+		return verdict.record(log)
 	except Exception:
 		log.mark_error(frappe.get_traceback())
 		raise
@@ -193,6 +206,8 @@ def on_order_cancelled(event_log: str):
 			result=", ".join(cancelled) or "nothing linked to cancel",
 		)
 		return {"cancelled": cancelled}
+	except TestOrderNotBooked as verdict:
+		return verdict.record(log)
 	except Exception:
 		log.mark_error(frappe.get_traceback())
 		raise
@@ -211,6 +226,125 @@ def _order_gid(payload: dict) -> str | None:
 	return f"gid://shopify/Order/{numeric}" if numeric else None
 
 
+# --------------------------------------------------------------------------------------
+# Test orders
+# --------------------------------------------------------------------------------------
+
+
+#: What a document made from a test order says about itself, where it has room to.
+TEST_ORDER_REMARK = "TEST ORDER"
+
+
+class TestOrderNotBooked(Exception):
+	"""A Shopify test order that must not become ERPNext documents.
+
+	Raised rather than returned as None, because the two outcomes have to be told apart.
+	A test order on a real shop with test orders switched off is ordinary -- somebody tried
+	the checkout -- and is simply skipped. One on a real shop with them switched *on* is a
+	misconfiguration that has already cost money once, and is recorded as an error.
+	"""
+
+	def __init__(self, reason: str, *, refused: bool):
+		super().__init__(reason)
+		self.refused = refused
+
+	def record(self, log) -> dict:
+		if self.refused:
+			log.mark_refused(str(self))
+		else:
+			log.mark_skipped(str(self))
+		return {"skipped": str(self)}
+
+
+def is_development_store(store: str) -> bool:
+	"""Ask Shopify, now, whether this shop is a development store.
+
+	Live rather than cached, because the answer can change underneath us: a partner
+	development store can be transferred to a merchant and put on a paid plan, and from that
+	moment its test orders are a real shop's. Test orders are rare enough that one cheap
+	query each costs nothing. The answer is written back to the store so the form shows it.
+
+	Fails safe. If Shopify cannot be asked, this is not a development store.
+	"""
+	try:
+		data = ShopifyClient.for_store(store).execute(load_query("shop"), {}, cost_hint=2)
+	except Exception:
+		frappe.logger("shopify_integration").warning(
+			f"Could not ask Shopify whether {store} is a development store; treating it as a "
+			"real shop.",
+			exc_info=True,
+		)
+		return False
+
+	plan = (data.get("shop") or {}).get("plan") or {}
+	development = bool(plan.get("partnerDevelopment"))
+	frappe.db.set_value(
+		"Shopify Store",
+		store,
+		{
+			"is_development_store": 1 if development else 0,
+			"shopify_plan": cstr(plan.get("publicDisplayName")) or None,
+		},
+		update_modified=False,
+	)
+	return development
+
+
+def guard_test_order(store: str, order: dict) -> None:
+	"""Stop a test order becoming real documents anywhere except a development store.
+
+	On 3 October a live store had Import Test Orders ticked, and test order #1001 -- paid
+	through Razorpay in test mode -- became a submitted Sales Order, Sales Invoice, Delivery
+	Note and a Payment Entry of 1,000 into the real Razorpay account: money that never
+	existed, in the live books. Its refund then added a credit note and a return.
+
+	So the setting alone is no longer enough. A test order is booked only when the setting
+	is on *and* Shopify says this is a development store; anywhere else it creates nothing,
+	and when the setting was on it is recorded as an error, because that is the
+	misconfiguration that did the damage.
+	"""
+	if not order.get("test"):
+		return
+
+	reference = order.get("name") or order.get("id")
+	if not frappe.db.get_value("Shopify Store", store, "import_test_orders"):
+		raise TestOrderNotBooked(
+			f"{reference} is a Shopify test order; test orders are not imported on this store.",
+			refused=False,
+		)
+
+	if is_development_store(store):
+		return
+
+	reason = (
+		f"{reference} is a Shopify test order on a real (non-development) shop, and was not "
+		f"booked. Import Test Orders is ticked on {store}, which is only allowed on a "
+		f"development store: here a test order would book money that never existed into the "
+		f"real accounts. Untick it on the Shopify Store."
+	)
+	frappe.log_error(title=f"Shopify: test order refused on {store}", message=reason)
+	raise TestOrderNotBooked(reason, refused=True)
+
+
+def mark_test_order(doc, order: dict | None) -> None:
+	"""Label a document made from a test order, so it can be found and reversed.
+
+	The check field is what a filter finds. The remark is what a person reading the printed
+	invoice or the payment sees, on the two of these documents that have one.
+	"""
+	if not (order or {}).get("test"):
+		return
+	if doc.meta.has_field("shopify_test_order"):
+		doc.shopify_test_order = 1
+	if doc.meta.has_field("remarks"):
+		remarks = cstr(doc.get("remarks")).strip()
+		if not remarks.startswith(TEST_ORDER_REMARK):
+			doc.remarks = (
+				f"{TEST_ORDER_REMARK} -- made from a Shopify test order; no real money moved."
+				+ (f"\n\n{remarks}" if remarks else "")
+			)
+
+
 def fetch_order(store: str, payload: dict) -> dict | None:
 	"""Refetch the order over GraphQL. See order_by_id.graphql for why."""
 	gid = _order_gid(payload)
@@ -223,26 +357,7 @@ def fetch_order(store: str, payload: dict) -> dict | None:
 	if not order:
 		return None
 
-	if order.get("test") and not frappe.db.get_value("Shopify Store", store, "import_test_orders"):
-		# Placed through the Bogus Gateway or a provider in test mode -- which is how
-		# everybody verifies this very integration, and how a merchant tries their checkout
-		# out before launch. Booked as real, one of these submits a Sales Order that reserves
-		# stock, a Sales Invoice, a Payment Entry into the real cash account and, once
-		# "fulfilled", a Delivery Note that takes the goods off the shelf and tells Shopify
-		# the shop has fewer than it does. Unpicking five submitted documents by hand is a
-		# bad first hour with a new integration.
-		#
-		# Returned as absent rather than thrown: every caller already treats None as "nothing
-		# to do here" and marks the event Success, which is the right outcome -- there is no
-		# fault to retry.
-		#
-		# A development store can only produce test orders, so there is a store setting to
-		# take them: without it the integration cannot be exercised end to end anywhere
-		# except a live shop with live money, which is not a reasonable way to test it.
-		frappe.logger("shopify_integration").info(
-			f"Ignoring Shopify order {order.get('name') or gid}: it is a test order."
-		)
-		return None
+	guard_test_order(store, order)
 
 	_backfill_addresses(order, payload)
 
@@ -429,6 +544,7 @@ def create_sales_order(store_doc, order: dict) -> str:
 		so.shopify_store = store_doc.name
 		so.shopify_order_gid = order_gid
 		so.shopify_order_number = cstr(order.get("name"))
+		mark_test_order(so, order)
 		so.currency = currency
 		so.conversion_rate = to_float(rate)
 		so.transaction_date = shopify_date(order.get("createdAt"))
@@ -661,6 +777,7 @@ def create_sales_invoice(store_doc, order: dict) -> dict:
 		si = make_sales_invoice(so_name, ignore_permissions=True)
 		si.shopify_store = store_doc.name
 		si.shopify_order_gid = order_gid
+		mark_test_order(si, order)
 		si.set_posting_time = 1
 		paid_at = order.get("processedAt") or order.get("createdAt")
 		si.posting_date = shopify_date(paid_at)
@@ -682,13 +799,45 @@ def create_sales_invoice(store_doc, order: dict) -> dict:
 	return {"sales_invoice": si.name, "payment_entry": payment}
 
 
+def _gateway_key(name) -> str:
+	return " ".join(cstr(name).split()).casefold()
+
+
+def payment_account(store_doc, gateways) -> tuple[str | None, str | None]:
+	"""(account, mode of payment) for money that came through these gateways.
+
+	Every payment used to land in the one Cash / Bank Account -- on the live store,
+	"Razorpay - VCJ". A cash-on-delivery order, where the courier collects and pays the shop
+	weeks later, would then have been booked as Razorpay money, and the Razorpay account
+	would never have matched Razorpay's own settlements again.
+
+	The first of the order's gateways that the store has mapped decides. Anything unmapped
+	falls back to the Cash / Bank Account, which is what every store did before this table.
+	"""
+	mapped = {
+		_gateway_key(row.gateway): row
+		for row in (store_doc.get("payment_gateway_map") or [])
+		if cstr(row.gateway).strip() and row.account
+	}
+	for gateway in gateways or []:
+		row = mapped.get(_gateway_key(gateway))
+		if row:
+			return row.account, row.mode_of_payment or None
+	return store_doc.cash_bank_account or None, None
+
+
 def _create_payment_entry(store_doc, invoice, order: dict, side: str) -> str | None:
 	"""Record the money received.
 
 	``orders/paid`` does not reliably mean paid in full, so the amount comes from the order's
 	outstanding balance rather than from its total (spec §8.4).
+
+	Only once Shopify says the money is in. A cash-on-delivery order sits at Pending until
+	the merchant marks it paid -- after the courier has collected -- so nothing is booked
+	before money exists, and it is booked then into the COD account its gateway maps to.
 	"""
-	if not store_doc.cash_bank_account:
+	account, mode_of_payment = payment_account(store_doc, order.get("paymentGatewayNames"))
+	if not account:
 		return None
 
 	status = cstr(order.get("displayFinancialStatus")).upper()
@@ -706,7 +855,10 @@ def _create_payment_entry(store_doc, invoice, order: dict, side: str) -> str | N
 	entry = get_payment_entry("Sales Invoice", invoice.name)
 	entry.reference_no = cstr(order.get("name")) or invoice.name
 	entry.reference_date = invoice.posting_date
-	entry.paid_to = store_doc.cash_bank_account
+	if mode_of_payment:
+		entry.mode_of_payment = mode_of_payment
+	entry.paid_to = account
+	mark_test_order(entry, order)
 	entry.paid_amount = to_float(quantize(received))
 	entry.received_amount = to_float(quantize(received))
 	for reference in entry.references:
@@ -763,6 +915,7 @@ def _create_delivery_note(store_doc, order: dict, so_name: str, fulfilment: dict
 		dn.shopify_store = store_doc.name
 		dn.shopify_order_gid = order["id"]
 		dn.shopify_fulfillment_gid = cstr(fulfilment.get("id"))
+		mark_test_order(dn, order)
 		dn.set_posting_time = 1
 		shipped_at = fulfilment.get("createdAt") or order.get("createdAt")
 		dn.posting_date = shopify_date(shipped_at)

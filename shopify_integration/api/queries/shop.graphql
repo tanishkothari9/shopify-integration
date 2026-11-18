@@ -1,5 +1,8 @@
 # Cheapest authenticated query available: used as the connection test when a store is
 # saved, to prove the token, the shop domain and the pinned API version all agree.
+#
+# `plan.partnerDevelopment` is what says whether this is a development store. It decides
+# whether a test order may be booked at all: on a real shop one is money that never existed.
 query shop {
   shop {
     id
@@ -7,5 +10,6 @@ query shop {
     myshopifyDomain
     currencyCode
     ianaTimezone
+    plan { partnerDevelopment publicDisplayName }
   }
 }

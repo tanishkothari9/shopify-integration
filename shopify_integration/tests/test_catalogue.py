@@ -19,6 +19,7 @@ from shopify_integration.tests.test_integration import (
 	SECRET_B,
 	ensure_erpnext_masters,
 	make_store,
+	publish_only_to,
 	with_hsn,
 )
 
@@ -30,6 +31,15 @@ def _ident(seed: str) -> int:
 	across runs would see different GIDs each time.
 	"""
 	return zlib.crc32(seed.encode()) % 1_000_000
+
+
+def item_for(store: str, sku: str) -> str | None:
+	"""The ERPNext item an import made for this SKU.
+
+	Not the SKU itself: a site naming items by series calls it STO-ITEM-..., and only the
+	link the import wrote says which.
+	"""
+	return frappe.db.get_value("Shopify Item Link", {"store": store, "sku": sku}, "item_code")
 
 
 def simple_product(sku="TEE-BASIC", gid=None, handle="tee-basic"):
@@ -114,20 +124,22 @@ class TestCatalogueMapping(FrappeTestCase):
 	def setUp(self):
 		# No commit here. FrappeTestCase rolls each test back, and committing would persist
 		# the previous test's documents past that rollback.
-		frappe.db.delete("Shopify Sync Queue")
+		# Only the test stores' rows: run on a working site, wiping the whole queue
+		# would throw away real work waiting to go to a live shop.
+		frappe.db.delete("Shopify Sync Queue", {"store": ["in", [self.store_a, self.store_b]]})
 
 	def test_simple_product_creates_one_item_and_one_link(self):
 		result = mapping.write_product_mapping(self.store_a, simple_product())
 
-		self.assertTrue(frappe.db.exists("Item", "TEE-BASIC"))
-		item = frappe.get_doc("Item", "TEE-BASIC")
+		self.assertTrue(frappe.db.exists("Item", result["item"]))
+		item = frappe.get_doc("Item", result["item"])
 		self.assertEqual(item.item_name, "Basic Tee")
 		self.assertFalse(item.get("has_variants"))
 		self.assertEqual(len(result["links"]), 1)
 
 	def test_simple_product_carries_weight_with_its_uom(self):
 		mapping.write_product_mapping(self.store_a, simple_product(sku="TEE-W"))
-		item = frappe.get_doc("Item", "TEE-W")
+		item = frappe.get_doc("Item", item_for(self.store_a, "TEE-W"))
 		self.assertEqual(item.weight_per_unit, 250.0)
 		self.assertEqual(item.weight_uom, "Gram")
 
@@ -137,13 +149,13 @@ class TestCatalogueMapping(FrappeTestCase):
 
 	def test_product_type_becomes_the_item_group(self):
 		mapping.write_product_mapping(self.store_a, simple_product(sku="TEE-G"))
-		self.assertEqual(frappe.db.get_value("Item", "TEE-G", "item_group"), "Shirts")
+		self.assertEqual(frappe.db.get_value("Item", item_for(self.store_a, "TEE-G"), "item_group"), "Shirts")
 
 	def test_link_caches_the_inventory_item_gid(self):
 		"""Not an optimisation detail: without it every inventory push costs an extra call."""
 		mapping.write_product_mapping(self.store_a, simple_product(sku="TEE-INV"))
 		link = frappe.db.get_value(
-			"Shopify Item Link", {"store": self.store_a, "item_code": "TEE-INV"}, "inventory_item_gid"
+			"Shopify Item Link", {"store": self.store_a, "sku": "TEE-INV"}, "inventory_item_gid"
 		)
 		self.assertEqual(link, f"gid://shopify/InventoryItem/{_ident('TEE-INV')}")
 
@@ -154,14 +166,14 @@ class TestCatalogueMapping(FrappeTestCase):
 		self.assertTrue(template.has_variants)
 		self.assertEqual({row.attribute for row in template.attributes}, {"Size", "Colour"})
 
-		for code in ("COT-S-RED", "COT-M-RED"):
-			variant = frappe.get_doc("Item", code)
+		for sku in ("COT-S-RED", "COT-M-RED"):
+			variant = frappe.get_doc("Item", item_for(self.store_a, sku))
 			self.assertEqual(variant.variant_of, template.name)
 		self.assertEqual(len(result["links"]), 2)
 
 	def test_variant_attributes_are_written(self):
 		mapping.write_product_mapping(self.store_a, variant_product())
-		variant = frappe.get_doc("Item", "COT-S-RED")
+		variant = frappe.get_doc("Item", item_for(self.store_a, "COT-S-RED"))
 		attrs = {row.attribute: row.attribute_value for row in variant.attributes}
 		self.assertEqual(attrs, {"Size": "S", "Colour": "Red"})
 
@@ -170,7 +182,7 @@ class TestCatalogueMapping(FrappeTestCase):
 		mapping.write_product_mapping(self.store_a, simple_product(sku="TEE-IDEM"))
 		mapping.write_product_mapping(self.store_a, simple_product(sku="TEE-IDEM"))
 
-		links = frappe.get_all("Shopify Item Link", filters={"store": self.store_a, "item_code": "TEE-IDEM"})
+		links = frappe.get_all("Shopify Item Link", filters={"store": self.store_a, "sku": "TEE-IDEM"})
 		self.assertEqual(len(links), 1)
 
 	def test_too_many_options_fails_clearly(self):
@@ -185,12 +197,15 @@ class TestCatalogueMapping(FrappeTestCase):
 		product = simple_product(sku="TEE-ARCH")
 		product["status"] = "ARCHIVED"
 		mapping.write_product_mapping(self.store_a, product)
-		self.assertEqual(frappe.db.get_value("Item", "TEE-ARCH", "disabled"), 1)
+		self.assertEqual(frappe.db.get_value("Item", item_for(self.store_a, "TEE-ARCH"), "disabled"), 1)
 
 	def test_variant_without_a_sku_gets_a_stable_generated_code(self):
 		product = simple_product(sku="", gid="gid://shopify/Product/400", handle="no-sku")
+		# The code the app asks for. A site naming items by series then names the item itself.
+		asked = mapping.resolve_item_code(self.store_a, product, product["variants"][0])
+		self.assertTrue(asked.startswith("SHOPIFY-"))
 		result = mapping.write_product_mapping(self.store_a, product)
-		self.assertTrue(result["item"].startswith("SHOPIFY-"))
+		self.assertTrue(frappe.db.exists("Item", result["item"]))
 
 	def test_two_stores_map_the_same_sku_independently(self):
 		"""Mandatory case: two stores, same SKU, independent mappings (spec §16)."""
@@ -200,7 +215,7 @@ class TestCatalogueMapping(FrappeTestCase):
 		)
 
 		links = frappe.get_all(
-			"Shopify Item Link", filters={"item_code": "SHARED-SKU"}, fields=["store", "variant_gid"]
+			"Shopify Item Link", filters={"sku": "SHARED-SKU"}, fields=["store", "variant_gid"]
 		)
 		self.assertEqual(len(links), 2)
 		self.assertEqual({link.store for link in links}, {self.store_a, self.store_b})
@@ -220,35 +235,45 @@ class TestEchoSuppression(FrappeTestCase):
 	def setUp(self):
 		# No commit here. FrappeTestCase rolls each test back, and committing would persist
 		# the previous test's documents past that rollback.
-		frappe.db.delete("Shopify Sync Queue")
+		# Only the test stores' rows: run on a working site, wiping the whole queue
+		# would throw away real work waiting to go to a live shop.
+		frappe.db.delete("Shopify Sync Queue", {"store": self.store_a})
 
 	def test_mapping_a_product_does_not_enqueue_a_push_back(self):
 		"""Shopify -> ERPNext must not become Shopify -> ERPNext -> Shopify."""
 		with patch.object(engine, "schedule_drain"):
 			mapping.write_product_mapping(self.store_a, simple_product(sku="ECHO-1"))
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "product"}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store_a, "operation": "product"}), 0
+		)
 
 	def test_variant_product_import_does_not_enqueue_either(self):
 		"""Templates, variants, attributes and suppliers are all saved during one import."""
 		with patch.object(engine, "schedule_drain"):
 			mapping.write_product_mapping(self.store_a, variant_product(gid="gid://shopify/Product/500"))
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "product"}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store_a, "operation": "product"}), 0
+		)
 
 	def test_a_genuine_erpnext_edit_does_enqueue(self):
 		"""The suppression must be narrow: a human editing the item still syncs."""
 		with patch.object(engine, "schedule_drain"):
 			mapping.write_product_mapping(self.store_a, simple_product(sku="ECHO-2"))
-			frappe.db.delete("Shopify Sync Queue")
+			frappe.db.delete("Shopify Sync Queue", {"store": self.store_a})
 
-			item = frappe.get_doc("Item", "ECHO-2")
+			item = frappe.get_doc("Item", item_for(self.store_a, "ECHO-2"))
 			item.item_name = "Renamed By A Human"
 			item.save(ignore_permissions=True)
 
-		rows = frappe.get_all("Shopify Sync Queue", filters={"operation": "product"}, fields=["dedupe_key"])
+		rows = frappe.get_all(
+			"Shopify Sync Queue",
+			filters={"store": self.store_a, "operation": "product"},
+			fields=["dedupe_key"],
+		)
 		self.assertEqual(len(rows), 1)
-		self.assertEqual(rows[0].dedupe_key, f"product:{self.store_a}:ECHO-2")
+		self.assertEqual(rows[0].dedupe_key, f"product:{self.store_a}:{item.name}")
 
 	def test_unlinked_items_never_enqueue(self):
 		"""Most items in a large ERPNext catalogue are not sold on Shopify at all."""
@@ -261,7 +286,9 @@ class TestEchoSuppression(FrappeTestCase):
 		with patch.object(engine, "schedule_drain"):
 			item.insert(ignore_permissions=True)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"ref_docname": "NOT-ON-SHOPIFY"}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store_a, "ref_docname": item.name}), 0
+		)
 
 	def test_template_items_never_enqueue(self):
 		"""A template is not sellable and has no Shopify variant of its own."""
@@ -269,13 +296,16 @@ class TestEchoSuppression(FrappeTestCase):
 			result = mapping.write_product_mapping(
 				self.store_a, variant_product(gid="gid://shopify/Product/600")
 			)
-			frappe.db.delete("Shopify Sync Queue")
+			frappe.db.delete("Shopify Sync Queue", {"store": self.store_a})
 
 			template = frappe.get_doc("Item", result["template"])
 			template.description = "Edited template"
 			template.save(ignore_permissions=True)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"ref_docname": result["template"]}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store_a, "ref_docname": result["template"]}),
+			0,
+		)
 
 
 class TestRealWorldPayloadShapes(FrappeTestCase):
@@ -297,7 +327,7 @@ class TestRealWorldPayloadShapes(FrappeTestCase):
 		}
 		mapping.write_product_mapping(self.store, product)
 
-		item = frappe.get_doc("Item", "WEIGHT-NUM")
+		item = frappe.get_doc("Item", item_for(self.store, "WEIGHT-NUM"))
 		self.assertEqual(item.weight_per_unit, 1.5)
 		self.assertEqual(item.weight_uom, "Kg")
 
@@ -309,13 +339,15 @@ class TestRealWorldPayloadShapes(FrappeTestCase):
 			"unit": "GRAMS",
 		}
 		mapping.write_product_mapping(self.store, product)
-		self.assertEqual(frappe.db.get_value("Item", "WEIGHT-ZERO", "weight_per_unit"), 0.0)
+		self.assertEqual(
+			frappe.db.get_value("Item", item_for(self.store, "WEIGHT-ZERO"), "weight_per_unit"), 0.0
+		)
 
 	def test_missing_measurement_is_tolerated(self):
 		product = simple_product(sku="WEIGHT-NONE")
 		product["variants"][0]["inventoryItem"].pop("measurement", None)
 		mapping.write_product_mapping(self.store, product)
-		self.assertTrue(frappe.db.exists("Item", "WEIGHT-NONE"))
+		self.assertTrue(frappe.db.exists("Item", item_for(self.store, "WEIGHT-NONE")))
 
 
 class TestItemGroupRoot(FrappeTestCase):
@@ -381,6 +413,9 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 		frappe.db.commit()
 
 	def tearDown(self):
+		# Gathered before the links go: should the echo ever make a twin again, only its
+		# link knows the name a site naming items by series gave it.
+		linked = self._items_of(self.gid)
 		frappe.db.delete("Shopify Item Link", {"store": self.store})
 		frappe.db.commit()
 		# variants first, then the templates they point at
@@ -390,6 +425,7 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 			self.template,
 			"erp-template-handle",
 			"brand-new-handle",
+			*linked,
 		):
 			if frappe.db.exists("Item", code):
 				frappe.delete_doc("Item", code, force=True, ignore_permissions=True)
@@ -407,6 +443,8 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 		t.append("attributes", {"attribute": "Colour"})
 		with_hsn(t)
 		t.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		self.template = t.name
 
 		v = frappe.new_doc("Item")
 		v.item_code = self.variant
@@ -419,6 +457,7 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 		with_hsn(v)
 		with patch.object(engine, "schedule_drain"):
 			v.insert(ignore_permissions=True)
+		self.variant = v.name
 
 		link = frappe.new_doc("Shopify Item Link")
 		link.store = self.store
@@ -458,11 +497,12 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 
 	def test_the_echo_reuses_the_erpnext_template(self):
 		self._erpnext_template_and_variant()
-		mapping.write_product_mapping(self.store, self._echo_from_shopify())
+		result = mapping.write_product_mapping(self.store, self._echo_from_shopify())
 		frappe.db.commit()
 
-		self.assertFalse(
-			frappe.db.exists("Item", "erp-template-handle"),
+		self.assertEqual(
+			result["template"],
+			self.template,
 			"the Shopify handle became a second template -- the original is now orphaned",
 		)
 		self.assertEqual(
@@ -481,18 +521,34 @@ class TestPublishingDoesNotDuplicateTheTemplate(FrappeTestCase):
 		product["variants"][0]["id"] = "gid://shopify/ProductVariant/77999"
 		product["variants"][0]["sku"] = "_Test Brand New-S"
 		product["variants"][0]["inventoryItem"]["id"] = "gid://shopify/InventoryItem/77999"
+		made = []
 		try:
-			mapping.write_product_mapping(self.store, product)
+			self.assertEqual(mapping.template_item_code(product), "brand-new-handle")
+			result = mapping.write_product_mapping(self.store, product)
 			frappe.db.commit()
-			self.assertTrue(frappe.db.exists("Item", "brand-new-handle"))
+			made = self._items_of(product["id"])
+			self.assertTrue(frappe.db.exists("Item", result["template"]))
+			self.assertNotEqual(result["template"], self.template, "a new product gets its own template")
 		finally:
+			made = made or self._items_of(product["id"])
 			frappe.db.delete("Shopify Item Link", {"store": self.store})
 			frappe.db.commit()
 			# the variant must go before the template it points at
-			for code in ("_Test Brand New-S", "brand-new-handle"):
+			for code in ("_Test Brand New-S", "brand-new-handle", *made):
 				if frappe.db.exists("Item", code):
 					frappe.delete_doc("Item", code, force=True, ignore_permissions=True)
 			frappe.db.commit()
+
+	def _items_of(self, product_gid: str) -> list[str]:
+		"""Variants first, then the template they point at, by the names the site gave them."""
+		links = frappe.get_all(
+			"Shopify Item Link",
+			filters={"store": self.store, "product_gid": product_gid},
+			fields=["item_code", "template_item"],
+		)
+		return [link.item_code for link in links] + [
+			link.template_item for link in links if link.template_item
+		]
 
 
 class TestATemplateSavedBeforeItsVariants(FrappeTestCase):
@@ -509,6 +565,7 @@ class TestATemplateSavedBeforeItsVariants(FrappeTestCase):
 
 	def setUp(self):
 		self.store = make_store("Test Store A", "test-a.myshopify.com", SECRET_A)
+		publish_only_to(self, self.store)
 		frappe.db.set_value(
 			"Shopify Store", self.store, {"sync_items": 1, "publish_new_items": 1}, update_modified=False
 		)
@@ -539,6 +596,8 @@ class TestATemplateSavedBeforeItsVariants(FrappeTestCase):
 		item.append("attributes", {"attribute": "Size"})
 		with_hsn(item)
 		item.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		self.template = item.name
 		return item
 
 	def _queued_for(self, item_code):
@@ -633,8 +692,12 @@ class TestPublishingFromERPNext(FrappeTestCase):
 		frappe.db.set_value("Shopify Store", self.store, "publish_new_items", 0)
 		frappe.db.commit()
 		frappe.clear_document_cache("Shopify Store", self.store)
+		publish_only_to(self, self.store)
 
-	tearDown = setUp
+	def tearDown(self):
+		frappe.db.set_value("Shopify Store", self.store, "publish_new_items", 0)
+		frappe.db.commit()
+		frappe.clear_document_cache("Shopify Store", self.store)
 
 	def _item(self, publish, has_variants=0):
 		code = f"PUB-{frappe.generate_hash(length=6)}"
@@ -656,6 +719,9 @@ class TestPublishingFromERPNext(FrappeTestCase):
 		with patch.object(engine, "schedule_drain"):
 			item.insert(ignore_permissions=True)
 		frappe.db.commit()
+		# Left behind, a test item ticked for Shopify is published by the next save of it.
+		self.addCleanup(frappe.db.commit)
+		self.addCleanup(frappe.delete_doc, "Item", item.name, force=True, ignore_permissions=True)
 		return item
 
 	def _publishes(self, item_code):
@@ -799,8 +865,10 @@ class TestPublishingVariants(FrappeTestCase):
 		with patch.object(engine, "schedule_drain"):
 			item.insert(ignore_permissions=True)
 		frappe.db.commit()
+		self.addCleanup(frappe.db.commit)
+		self.addCleanup(frappe.delete_doc, "Item", item.name, force=True, ignore_permissions=True)
 
-		self.assertIsNone(product_module._create_product(Client(), store, code))
+		self.assertIsNone(product_module._create_product(Client(), store, item.name))
 		self.assertEqual(calls, [], "nothing should have been sent to Shopify")
 
 	def test_a_new_variant_inherits_the_templates_decision(self):

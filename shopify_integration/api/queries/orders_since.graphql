@@ -8,6 +8,10 @@ query ordersSince($search: String!, $cursor: String) {
         name
         createdAt
         cancelledAt
+        # Two scalars, so the nightly check can see an order ERPNext has but is behind on --
+        # paid, shipped or refunded in Shopify with nothing booked for it here.
+        displayFinancialStatus
+        displayFulfillmentStatus
       }
     }
     pageInfo {

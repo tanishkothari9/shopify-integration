@@ -224,6 +224,8 @@ class InitialStateCase(FrappeTestCase):
 		with_hsn(item)
 		item.flags.ignore_mandatory = True
 		item.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		code = item.name
 		item.db_set("image", "/files/loop.png", update_modified=False)
 
 		link = frappe.new_doc("Shopify Item Link")
@@ -234,9 +236,11 @@ class InitialStateCase(FrappeTestCase):
 		link.insert(ignore_permissions=True)
 		frappe.db.commit()
 
-		self.addCleanup(frappe.delete_doc, "Shopify Item Link", link.name, force=True, ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "Item", code, force=True, ignore_permissions=True)
+		# Cleanups run last-registered first, so the commit goes in first to run after both
+		# deletes; registered last it ran before them and the rollback undid them.
 		self.addCleanup(frappe.db.commit)
+		self.addCleanup(frappe.delete_doc, "Item", code, force=True, ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "Shopify Item Link", link.name, force=True, ignore_permissions=True)
 		return code, link.name
 
 	def test_initial_state_is_pushed_once_however_many_webhooks_arrive(self):

@@ -113,6 +113,8 @@ class _BandedItem(FrappeTestCase):
 			)
 		with_hsn(doc)
 		doc.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		code = doc.name
 		self.made.append(("Item", code))
 		frappe.db.commit()
 		return code

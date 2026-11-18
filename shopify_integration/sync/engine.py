@@ -193,6 +193,7 @@ def enqueue_sync(
 	ref_docname: str | None = None,
 	payload: dict | None = None,
 	priority: int | None = None,
+	release_hold: bool = True,
 ) -> str | None:
 	"""Insert a Pending row unless one already exists for this dedupe_key, then schedule a drain.
 
@@ -201,6 +202,10 @@ def enqueue_sync(
 
 	Returns the row name, or None when coalesced into an existing Pending row, or None
 	when the circuit breaker has this item's operation stopped.
+
+	`release_hold` lets a coalescing enqueue cut short a deliberate hold on the row it
+	joins -- see `_release_hold`. Pass False from anything that is itself a correction
+	rather than a real change, so a second drift notice can never undo the first one's wait.
 	"""
 	subject = cstr(ref_docname)
 	if _breaker_blocks(store, operation, subject):
@@ -228,12 +233,57 @@ def enqueue_sync(
 			# Coalesced: a Pending row for this key already exists and will pick up the
 			# current state when it drains. Losing this insert is the design, not a failure.
 			frappe.clear_last_message()
+			if release_hold and _release_hold(dedupe_key):
+				schedule_drain(store)
 			return None
 		raise
 
 	_breaker_count(store, operation, subject)
 	schedule_drain(store)
 	return doc.name
+
+
+def _release_hold(dedupe_key: str) -> bool:
+	"""Let a deliberately held row run now, because something real has just joined it.
+
+	A drift correction is held for `DRIFT_SETTLE_SECONDS` after a website sale, so it does
+	not push ERPNext's figure before the Sales Order that reserves the unit has imported.
+	But anything else for the same item and location coalesces into that held row and
+	waits with it -- and the held row only runs at the next once-a-minute sweep. Measured on
+	the test site: closing or cancelling an order reached Shopify after 2 min 16 s instead
+	of about 3 s, and a counter sale in that window left a sold piece on sale on the website.
+
+	A real stock movement joining the row means ERPNext's figure has just changed, which is
+	exactly when a push is wanted, so the hold has done its job. The push recomputes from
+	ERPNext when it drains, so nothing stale is sent.
+
+	Only rows with no attempts are holds. A row with attempts behind it is backing off after
+	a failure, and cutting that short would hammer Shopify with the call it just refused.
+	"""
+	now = now_datetime()
+	held = frappe.db.sql(
+		"""SELECT name FROM `tabShopify Sync Queue`
+		   WHERE pending_dedupe_key = %(key)s
+		     AND state = 'Pending'
+		     AND IFNULL(attempts, 0) = 0
+		     AND next_attempt_at > %(now)s
+		   LIMIT 1""",
+		{"key": dedupe_key, "now": now},
+	)
+	if not held:
+		return False
+
+	# The same conditions again on the write, so a drain that claims the row -- or a failure
+	# that puts it into backoff -- between the read and here is left exactly as it is.
+	frappe.db.sql(
+		"""UPDATE `tabShopify Sync Queue` SET next_attempt_at = %(now)s
+		   WHERE name = %(name)s
+		     AND state = 'Pending'
+		     AND IFNULL(attempts, 0) = 0
+		     AND next_attempt_at > %(now)s""",
+		{"name": held[0][0], "now": now},
+	)
+	return True
 
 
 def schedule_drain(store: str, *, follow_on: bool = False) -> None:
@@ -489,6 +539,109 @@ def _fail(name: str, message: str) -> None:
 		{"state": "Failed", "last_error": message, "pending_dedupe_key": None},
 		update_modified=True,
 	)
+
+
+def _disabled_marker(store: str) -> str:
+	"""What a row records when it failed only because its store was switched off.
+
+	The client's own wording, from `credentials_for_store` in api/client.py. Change one and
+	the test that pins them together fails, rather than this silently matching nothing.
+	"""
+	return f"Shopify Store '{store}' is disabled"
+
+
+def _work_is_gone(store: str, row) -> str | None:
+	"""Why this row's work can no longer be done, or None if it still can.
+
+	Retrying it would only fail again, and leaving it Failed puts it on the dashboard for
+	somebody to investigate and find nothing.
+	"""
+	if row.ref_doctype and row.ref_docname and not frappe.db.exists(row.ref_doctype, row.ref_docname):
+		return f"its {row.ref_doctype} {row.ref_docname} no longer exists"
+
+	if row.ref_doctype != "Item" or not row.ref_docname:
+		return None
+
+	subject = frappe.db.get_value("Item", row.ref_docname, "variant_of") or row.ref_docname
+	linked = frappe.db.exists(
+		"Shopify Item Link",
+		{"store": store, "item_code": ["in", list({row.ref_docname, subject})], "product_gid": ["is", "set"]},
+	) or frappe.db.exists(
+		"Shopify Item Link", {"store": store, "template_item": subject, "product_gid": ["is", "set"]}
+	)
+	if linked:
+		return None
+	if row.operation == "product" and frappe.db.get_value("Item", subject, "publish_to_shopify"):
+		# Not on Shopify yet, but meant to be: the product row is what puts it there.
+		return None
+	return f"{row.ref_docname} is not on {store} any more"
+
+
+def retry_failed_rows(store: str, *, only_store_disabled: bool = False) -> dict:
+	"""Put Failed rows back in the queue, and clear the ones that can never succeed.
+
+	A Failed row stayed Failed: nothing ever ran it again. The live store had 38 of them --
+	five from the days the store was switched off, and 33 collection rows from a GraphQL type
+	error long since fixed -- all still listed, all permanently lost work.
+
+	`only_store_disabled` is for switching a store back on, where only the rows that failed
+	*because* it was off deserve another go; anything else failed for its own reason and is
+	the Retry Failed button's to decide.
+
+	A row whose work is gone -- its Item deleted, its product unlinked -- is retired as Done
+	with the reason, rather than deleted, so the record of what happened stays.
+	"""
+	marker = _disabled_marker(store)
+	rows = frappe.get_all(
+		"Shopify Sync Queue",
+		filters={"store": store, "state": "Failed"},
+		fields=["name", "operation", "dedupe_key", "ref_doctype", "ref_docname", "last_error"],
+		order_by="creation asc",
+	)
+
+	retried = cleared = superseded = 0
+	for row in rows:
+		if only_store_disabled and marker not in cstr(row.last_error):
+			continue
+
+		gone = _work_is_gone(store, row)
+		if gone:
+			_supersede(row.name, f"Cleared on retry: {gone}. Previously: {cstr(row.last_error)[:500]}")
+			cleared += 1
+			continue
+
+		if frappe.db.exists("Shopify Sync Queue", {"pending_dedupe_key": row.dedupe_key}):
+			# A newer row is already queued for the same work and will do it.
+			_supersede(row.name, "Superseded on retry by a row already queued for the same work.")
+			superseded += 1
+			continue
+
+		try:
+			frappe.db.set_value(
+				"Shopify Sync Queue",
+				row.name,
+				{
+					"state": "Pending",
+					"attempts": 0,
+					"next_attempt_at": now_datetime(),
+					"pending_dedupe_key": row.dedupe_key,
+					"last_error": f"Retried after: {cstr(row.last_error)[:1000]}",
+				},
+				update_modified=True,
+			)
+		except Exception as exc:
+			if not _is_duplicate(exc):
+				raise
+			# Lost a race with an enqueue for the same work, which will do it.
+			_supersede(row.name, "Superseded on retry by a row queued for the same work.")
+			superseded += 1
+			continue
+		retried += 1
+
+	frappe.db.commit()
+	if retried:
+		schedule_drain(store)
+	return {"retried": retried, "cleared": cleared, "superseded": superseded}
 
 
 def _supersede(name: str, reason: str) -> None:

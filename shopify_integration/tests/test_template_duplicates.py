@@ -57,6 +57,8 @@ class _LinkCase(FrappeTestCase):
 		doc.stock_uom = "Nos"
 		with_hsn(doc)
 		doc.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		code = doc.name
 		self.made.append(("Item", code))
 		return code
 
@@ -79,8 +81,8 @@ class TestFindingAPublishedTemplate(_LinkCase):
 	def test_a_template_is_found_through_its_variants(self):
 		"""The regression. This returned nothing, and a second product was created."""
 		template = self._item("ZZ-TPL-A")
-		self._item("ZZ-TPL-A-S", template=template)
-		self._variant_link("ZZ-TPL-A-S", template, "gid://shopify/ProductVariant/1")
+		variant = self._item("ZZ-TPL-A-S", template=template)
+		self._variant_link(variant, template, "gid://shopify/ProductVariant/1")
 
 		found = product_link_for(self.store, template)
 		self.assertIsNotNone(found, "a published template must never look unpublished")
@@ -131,8 +133,8 @@ class TestThePublishDecisionBelongsToTheProduct(_LinkCase):
 		"""Keyed by link it was unanswerable for a template, so a DRAFT template that became
 		ACTIVE was never put on the Online Store."""
 		template = self._item("ZZ-TPL-D")
-		self._item("ZZ-TPL-D-S", template=template)
-		self._variant_link("ZZ-TPL-D-S", template, "gid://shopify/ProductVariant/4")
+		variant = self._item("ZZ-TPL-D-S", template=template)
+		self._variant_link(variant, template, "gid://shopify/ProductVariant/4")
 
 		self.assertFalse(_publish_decided(self.store, PRODUCT))
 		_mark_publish_decided(self.store, PRODUCT)
@@ -148,8 +150,8 @@ class TestRecognisingOurOwnProduct(_LinkCase):
 
 	def test_a_product_is_recognised_by_its_gid(self):
 		template = self._item("ZZ-TPL-E")
-		self._item("ZZ-TPL-E-S", template=template)
-		self._variant_link("ZZ-TPL-E-S", template, "gid://shopify/ProductVariant/5")
+		variant = self._item("ZZ-TPL-E-S", template=template)
+		self._variant_link(variant, template, "gid://shopify/ProductVariant/5")
 
 		self.assertEqual(_template_already_linked(self.store, {"id": PRODUCT, "variants": []}), template)
 
@@ -157,10 +159,10 @@ class TestRecognisingOurOwnProduct(_LinkCase):
 		"""The duplicate case. The new product has no links of its own, but its SKUs are item
 		codes this store already sells, so the range is ours."""
 		template = self._item("ZZ-TPL-F")
-		self._item("ZZ-TPL-F-S", template=template)
-		self._variant_link("ZZ-TPL-F-S", template, "gid://shopify/ProductVariant/6")
+		variant = self._item("ZZ-TPL-F-S", template=template)
+		self._variant_link(variant, template, "gid://shopify/ProductVariant/6")
 
-		duplicate = {"id": "gid://shopify/Product/15375267496106", "variants": [{"sku": "ZZ-TPL-F-S"}]}
+		duplicate = {"id": "gid://shopify/Product/15375267496106", "variants": [{"sku": variant}]}
 		self.assertEqual(
 			_template_already_linked(self.store, duplicate),
 			template,
@@ -178,17 +180,17 @@ class TestRecognisingOurOwnProduct(_LinkCase):
 	def test_skus_spanning_two_templates_are_not_guessed_at(self):
 		first = self._item("ZZ-TPL-G")
 		second = self._item("ZZ-TPL-H")
-		self._item("ZZ-TPL-G-S", template=first)
-		self._item("ZZ-TPL-H-S", template=second)
-		self._variant_link("ZZ-TPL-G-S", first, "gid://shopify/ProductVariant/7")
-		self._variant_link("ZZ-TPL-H-S", second, "gid://shopify/ProductVariant/8")
+		first_variant = self._item("ZZ-TPL-G-S", template=first)
+		second_variant = self._item("ZZ-TPL-H-S", template=second)
+		self._variant_link(first_variant, first, "gid://shopify/ProductVariant/7")
+		self._variant_link(second_variant, second, "gid://shopify/ProductVariant/8")
 
 		self.assertIsNone(
 			_template_already_linked(
 				self.store,
 				{
 					"id": "gid://shopify/Product/998",
-					"variants": [{"sku": "ZZ-TPL-G-S"}, {"sku": "ZZ-TPL-H-S"}],
+					"variants": [{"sku": first_variant}, {"sku": second_variant}],
 				},
 			),
 			"two ranges in one product is a mess for a person, not a guess for us",

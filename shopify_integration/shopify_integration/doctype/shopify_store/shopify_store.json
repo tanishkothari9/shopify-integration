@@ -30,6 +30,7 @@
   "selling_price_list",
   "column_break_acct",
   "cash_bank_account",
+  "payment_gateway_map",
   "shipping_item",
   "section_series",
   "sales_order_series",
@@ -40,6 +41,8 @@
   "section_inbound",
   "sync_orders",
   "import_test_orders",
+  "is_development_store",
+  "shopify_plan",
   "sync_invoices",
   "column_break_inbound",
   "sync_delivery_notes",
@@ -464,7 +467,7 @@
    "default": "0",
    "label": "Import Test Orders",
    "depends_on": "sync_orders",
-   "description": "Import orders Shopify marks as tests -- those paid through the Bogus Gateway or a provider in test mode. Off for a real shop, where a test order booked as a sale reserves stock and pays into the real bank account. On for a development store, which is the only kind of order one can place there."
+   "description": "Development stores only. Imports orders Shopify marks as tests -- the Bogus Gateway, or a provider in test mode -- marked Shopify Test Order on every document they produce. Refused on a real shop, where a test order booked as a sale reserves stock and pays money that never existed into a real bank account. Even if ticked, a real shop's test orders create nothing and are logged as errors."
   },
   {
    "fieldname": "verify_stock_before_write",
@@ -481,6 +484,27 @@
    "default": "0",
    "depends_on": "sync_invoices",
    "description": "Off by default. Cancelling a paid order in Shopify closes the Sales Order and releases its stock, but leaves the invoice and the payment standing, because the customer's money is still held until a refund is actually issued -- and cancelling the Payment Entry would leave ERPNext with no record of money it genuinely received. The refund webhook then credits the invoice as a return does. Tick this only if you would rather the invoice and payment were cancelled outright."
+  },
+  {
+   "fieldname": "shopify_plan",
+   "fieldtype": "Data",
+   "label": "Shopify Plan",
+   "read_only": 1
+  },
+  {
+   "fieldname": "is_development_store",
+   "fieldtype": "Check",
+   "label": "Development Store",
+   "read_only": 1,
+   "default": "0",
+   "description": "Read from Shopify (shop.plan.partnerDevelopment), refreshed by Test Connection and by every test order that arrives. Test orders are only ever booked on a development store."
+  },
+  {
+   "fieldname": "payment_gateway_map",
+   "fieldtype": "Table",
+   "options": "Shopify Payment Gateway",
+   "label": "Payment Gateway Accounts",
+   "description": "Which account each Shopify payment gateway's money goes into. A gateway not listed here falls back to the Cash / Bank Account above. A refund always leaves from the account its original payment came into."
   }
  ],
  "index_web_pages_for_search": 1,

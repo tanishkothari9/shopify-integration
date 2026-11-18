@@ -30,10 +30,54 @@ class ShopifyStore(Document):
 	def validate(self):
 		self.shop_domain = normalise_shop_domain(self.shop_domain)
 		self.validate_api_version()
+		self.validate_test_orders()
 
 		from shopify_integration.api.webhooks import callback_url
 
 		self.webhook_callback_url = callback_url(get_url())
+
+	def validate_test_orders(self):
+		"""Refuse Import Test Orders on a real shop.
+
+		On a live store it turned test order #1001 into a Sales Order, an invoice, a delivery
+		and a payment of money that never existed. The order import refuses them on a real
+		shop whatever this says, so this is the earlier and clearer half of the same rule.
+
+		Asked of Shopify only when the box is being ticked, so a development store's other
+		saves never wait on the network. Otherwise the last answer stands; if there is none
+		yet, the setting is allowed with a warning and the import makes the call.
+		"""
+		if not self.import_test_orders:
+			return
+
+		if not self.is_new() and self.has_value_changed("import_test_orders"):
+			answer = _shop_plan(self.name)
+			if answer is not None:
+				self.is_development_store = 1 if answer["development"] else 0
+				self.shopify_plan = answer["plan"]
+			development = None if answer is None else answer["development"]
+		else:
+			development = bool(self.is_development_store) if self.shopify_plan else None
+
+		if development is False:
+			frappe.throw(
+				_(
+					"Import Test Orders is only allowed on a development store. Shopify says "
+					"{0} is on the {1} plan, a real shop, where a test order would book a sale "
+					"and a payment of money that never existed."
+				).format(self.shop_domain or self.name, self.shopify_plan or _("a paid")),
+				title=_("Not a development store"),
+			)
+		if development is None:
+			frappe.msgprint(
+				_(
+					"Could not confirm with Shopify that this is a development store. Test "
+					"orders will still be refused on a real shop when they arrive; press Test "
+					"Connection to check now."
+				),
+				indicator="orange",
+				alert=True,
+			)
 
 	def validate_api_version(self):
 		if not API_VERSION_PATTERN.match(self.api_version or ""):
@@ -64,6 +108,19 @@ class ShopifyStore(Document):
 			enqueue_after_commit=True,
 			store=self.name,
 		)
+
+		if self.enabled:
+			# The work that failed only because the store was off. Anything that failed for a
+			# reason of its own is left for the Retry Failed button, where a person decides.
+			frappe.enqueue(
+				"shopify_integration.sync.engine.retry_failed_rows",
+				queue="short",
+				job_id=f"shopify_retry_after_enable::{self.name}",
+				deduplicate=True,
+				enqueue_after_commit=True,
+				store=self.name,
+				only_store_disabled=True,
+			)
 
 	def on_trash(self):
 		if self.enabled:
@@ -212,13 +269,35 @@ def test_connection(store: str) -> dict:
 		return {"ok": False, "problem": str(exc), "hint": None}
 
 	shop = data.get("shop") or {}
+	plan = shop.get("plan") or {}
+	development = bool(plan.get("partnerDevelopment"))
+	frappe.db.set_value(
+		"Shopify Store",
+		store,
+		{"is_development_store": 1 if development else 0, "shopify_plan": plan.get("publicDisplayName")},
+		update_modified=False,
+	)
 	return {
 		"ok": True,
 		"name": shop.get("name"),
 		"domain": shop.get("myshopifyDomain"),
 		"currency": shop.get("currencyCode"),
 		"timezone": shop.get("ianaTimezone"),
+		"plan": plan.get("publicDisplayName"),
+		"development": development,
 	}
+
+
+def _shop_plan(store: str) -> dict | None:
+	"""{development, plan} straight from Shopify, or None if it cannot be asked."""
+	from shopify_integration.api.client import ShopifyClient, load_query
+
+	try:
+		data = ShopifyClient.for_store(store).execute(load_query("shop"), cost_hint=2)
+	except Exception:
+		return None
+	plan = (data.get("shop") or {}).get("plan") or {}
+	return {"development": bool(plan.get("partnerDevelopment")), "plan": plan.get("publicDisplayName")}
 
 
 @frappe.whitelist()
@@ -367,3 +446,13 @@ def create_metafield_definitions(store: str) -> dict:
 	from shopify_integration.outbound.content import ensure_metafield_definitions
 
 	return ensure_metafield_definitions(ShopifyClient.for_store(store))
+
+
+@frappe.whitelist()
+def retry_failed_sync(store: str) -> dict:
+	"""Put this store's Failed queue rows back in the queue. Called from the form."""
+	frappe.has_permission("Shopify Store", "write", doc=store, throw=True)
+
+	from shopify_integration.sync.engine import retry_failed_rows
+
+	return retry_failed_rows(store)

@@ -49,7 +49,7 @@ class TestRecognisingTheSettledState(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": 1,
 				"rate": 100,
 				"warehouse": self.warehouse,
@@ -81,7 +81,7 @@ class TestRecognisingTheSettledState(OrderTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": -1 if is_return else 1,
 				"rate": rate,
 				"warehouse": self.warehouse,

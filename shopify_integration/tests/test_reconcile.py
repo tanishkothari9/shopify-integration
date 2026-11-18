@@ -81,7 +81,9 @@ class TestInventoryReconciliation(ReconcileTestCase):
 
 		self.assertEqual(result["drifted"], 1)
 		self.assertEqual(result["corrected"], 1)
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "inventory"}), 1)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "inventory"}), 1
+		)
 
 	def test_the_correction_runs_towards_shopify_only(self):
 		"""ERPNext stock is never rewritten from Shopify -- that loop has no fixed point."""

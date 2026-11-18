@@ -196,9 +196,11 @@ class MediaCase(FrappeTestCase):
 		item.insert(ignore_permissions=True)
 		if image:
 			item.db_set("image", image, update_modified=False)
-		self.addCleanup(self._forget, code)
+		# The name the site gave it, not the code asked for: a site that names items by series
+		# turns ZZ-MEDIA-... into STO-ITEM-..., and the code then names nothing.
+		self.addCleanup(self._forget, item.name)
 		frappe.db.commit()
-		return code
+		return item.name
 
 	def _attach(self, item_code, file_name, private=0):
 		"""A real attachment. Frappe opens an uploaded .png with PIL, and gives two files with
@@ -299,6 +301,8 @@ class TestWhatErpnextSaysTheProductShouldHave(MediaCase):
 		doc.append("attributes", {"attribute": attribute})
 		with_hsn(doc)
 		doc.insert(ignore_permissions=True)
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		code = doc.name
 		self.addCleanup(self._forget, code)
 		frappe.db.commit()
 		return code
@@ -625,7 +629,10 @@ class TestTheTriggers(MediaCase):
 			self._attach(item, "new.png")
 
 		self.assertEqual(
-			frappe.get_all("Shopify Sync Queue", filters={"operation": "media"}, pluck="name"), []
+			frappe.get_all(
+				"Shopify Sync Queue", filters={"store": self.store, "operation": "media"}, pluck="name"
+			),
+			[],
 		)
 
 	def test_the_operation_has_a_handler(self):

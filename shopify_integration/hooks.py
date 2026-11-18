@@ -27,7 +27,11 @@ scheduler_events = {
 		# Re-run inbound handlers that failed and are due another attempt. The outbound queue
 		# has always retried; the inbound side never did, so a webhook that failed for any
 		# reason at all stayed failed until a person opened the log.
-		"*/2 * * * *": ["shopify_integration.inbound.webhook.retry_failed_events"],
+		"*/2 * * * *": [
+			"shopify_integration.inbound.webhook.retry_failed_events",
+			# Events whose job was lost in a restart, which would otherwise stay Queued for ever.
+			"shopify_integration.inbound.webhook.requeue_lost_events",
+		],
 		# Nightly drift check. Not a safety net like the others but a feature in its own
 		# right: it is what lets an operator trust the integration rather than watch it.
 		"0 3 * * *": ["shopify_integration.sync.reconcile.reconcile_all_stores"],

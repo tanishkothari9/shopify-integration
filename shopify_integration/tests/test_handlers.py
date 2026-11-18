@@ -85,7 +85,7 @@ class HandlerTestCase(OrderTestCase):
 	def setUpClass(cls):
 		super().setUpClass()
 		frappe.db.set_value("Shopify Store", cls.store, "sync_refunds", 1)
-		ensure_stock("ORD-TEE", cls.warehouse, 200)
+		ensure_stock(cls.item_code, cls.warehouse, 200)
 		clear_shopify_documents(cls.store)
 		frappe.db.commit()
 
@@ -263,7 +263,7 @@ class TestRefundHandler(HandlerTestCase):
 class TestInventoryHandler(HandlerTestCase):
 	def test_inventory_level_update_records_the_outcome(self):
 		link = frappe.db.get_value(
-			"Shopify Item Link", {"store": self.store, "item_code": "ORD-TEE"}, "inventory_item_gid"
+			"Shopify Item Link", {"store": self.store, "item_code": self.item_code}, "inventory_item_gid"
 		)
 		event = log_for(
 			self.store,

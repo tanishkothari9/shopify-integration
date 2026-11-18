@@ -83,6 +83,9 @@ def detect_drift(store: str, payload: dict) -> dict:
 		ref_doctype="Shopify Item Link",
 		ref_docname=link.name,
 		payload={"item_code": link.item_code, "location_gid": location_gid},
+		# A correction, not a change: a second drift notice must never cut the first one's
+		# hold short, or the hold would protect nothing.
+		release_hold=False,
 	)
 
 	# Held back, because this notification and the order that caused it arrive together and

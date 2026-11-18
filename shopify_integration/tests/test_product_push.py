@@ -19,7 +19,7 @@ from frappe.tests.utils import FrappeTestCase
 from shopify_integration.outbound import media as media_module
 from shopify_integration.outbound import product as product_module
 from shopify_integration.tests.test_handlers import FakeClient
-from shopify_integration.tests.test_integration import SECRET_A, make_store, with_hsn
+from shopify_integration.tests.test_integration import SECRET_A, fixture_item, make_store
 
 PRODUCT_GID = "gid://shopify/Product/9001"
 
@@ -30,17 +30,13 @@ class ProductPushTestCase(FrappeTestCase):
 		super().setUpClass()
 		cls.store = make_store("Test Store A", "test-a.myshopify.com", SECRET_A)
 
-		cls.item_code = "_Test Shopify Copy Item"
-		if not frappe.db.exists("Item", cls.item_code):
-			item = frappe.new_doc("Item")
-			item.item_code = cls.item_code
-			item.item_name = "Plain ERPNext Name"
-			item.description = "Plain ERPNext description"
-			item.item_group = frappe.get_all("Item Group", limit=1, pluck="name")[0]
-			item.stock_uom = "Nos"
-			item.is_stock_item = 1
-			with_hsn(item)
-			item.insert(ignore_permissions=True)
+		cls.item_code = fixture_item(
+			"_Test Shopify Copy Item",
+			cls.addClassCleanup,
+			item_name="Plain ERPNext Name",
+			description="Plain ERPNext description",
+			is_stock_item=1,
+		)
 
 		if not frappe.db.exists("Shopify Item Link", {"store": cls.store, "item_code": cls.item_code}):
 			link = frappe.new_doc("Shopify Item Link")
@@ -49,6 +45,10 @@ class ProductPushTestCase(FrappeTestCase):
 			link.product_gid = PRODUCT_GID
 			link.variant_gid = "gid://shopify/ProductVariant/9001"
 			link.insert(ignore_permissions=True)
+			cls.addClassCleanup(frappe.db.commit)
+			cls.addClassCleanup(
+				frappe.delete_doc, "Shopify Item Link", link.name, force=True, ignore_permissions=True
+			)
 		frappe.db.commit()
 
 	def _push(self) -> dict:

@@ -82,7 +82,9 @@ class TestWhetherACustomerHasAHistory(_CustomerCase):
 		customer = self.customer("Busy")
 		company = frappe.get_all("Company", limit=1, pluck="name")[0]
 		warehouse = frappe.db.get_value("Warehouse", {"company": company, "is_group": 0}, "name")
-		item = frappe.get_all("Item", filters={"has_variants": 0, "is_stock_item": 1}, limit=1, pluck="name")
+		item = frappe.get_all(
+			"Item", filters={"has_variants": 0, "is_stock_item": 1, "disabled": 0}, limit=1, pluck="name"
+		)
 		if not (warehouse and item):
 			self.skipTest("no warehouse or item on this site")
 

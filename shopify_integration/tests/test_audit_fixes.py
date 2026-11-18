@@ -16,6 +16,7 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 
 from shopify_integration.api.client import QUERY_DIR
+from shopify_integration.tests.test_integration import a_test_store
 
 
 class TestSavingAVariantDoesNotArchiveTheWholeProduct(FrappeTestCase):
@@ -91,6 +92,8 @@ def _template_with(disabled: int, children: list[int]) -> str:
 	with_hsn(doc)
 	doc.flags.ignore_mandatory = True
 	doc.insert(ignore_permissions=True)
+	# The name the site gave it: a site naming items by series renames the code asked for.
+	code = doc.name
 
 	for n, child_disabled in enumerate(children):
 		child = frappe.new_doc("Item")
@@ -131,6 +134,8 @@ def _plain_item(disabled: int) -> str:
 	doc.disabled = disabled
 	with_hsn(doc)
 	doc.insert(ignore_permissions=True)
+	# The name the site gave it: a site naming items by series renames the code asked for.
+	code = doc.name
 	frappe.db.commit()
 	return code
 
@@ -336,16 +341,17 @@ class TestATestOrderIsNotASale(FrappeTestCase):
 	def test_a_test_order_is_not_imported(self):
 		from shopify_integration.inbound import order as module
 
-		store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		store = a_test_store()
 		client = _OrderClient({"id": "gid://shopify/Order/1", "name": "#1", "test": True})
 
 		with patch.object(module.ShopifyClient, "for_store", return_value=client):
-			self.assertIsNone(module.fetch_order(store, {"admin_graphql_api_id": "gid://shopify/Order/1"}))
+			with self.assertRaises(module.TestOrderNotBooked):
+				module.fetch_order(store, {"admin_graphql_api_id": "gid://shopify/Order/1"})
 
 	def test_a_real_order_still_is(self):
 		from shopify_integration.inbound import order as module
 
-		store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		store = a_test_store()
 		client = _OrderClient({"id": "gid://shopify/Order/2", "name": "#2", "test": False})
 
 		with patch.object(module.ShopifyClient, "for_store", return_value=client):
@@ -357,7 +363,7 @@ class TestATestOrderIsNotASale(FrappeTestCase):
 		"""A payload from before the field was requested must not start being skipped."""
 		from shopify_integration.inbound import order as module
 
-		store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		store = a_test_store()
 		client = _OrderClient({"id": "gid://shopify/Order/3", "name": "#3"})
 
 		with patch.object(module.ShopifyClient, "for_store", return_value=client):
@@ -542,20 +548,10 @@ class TestShippingAsAnItem(FrappeTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		from shopify_integration.tests.test_integration import SECRET_A, make_store, with_hsn
+		from shopify_integration.tests.test_integration import SECRET_A, fixture_item, make_store
 
 		cls.store = make_store("Test Store A", "test-a.myshopify.com", SECRET_A)
-
-		if not frappe.db.exists("Item", "ZZ-FREIGHT"):
-			item = frappe.new_doc("Item")
-			item.item_code = "ZZ-FREIGHT"
-			item.item_name = "Delivery"
-			item.item_group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
-			item.stock_uom = "Nos"
-			item.is_stock_item = 0
-			with_hsn(item)
-			item.insert(ignore_permissions=True)
-			frappe.db.commit()
+		cls.freight = fixture_item("ZZ-FREIGHT", cls.addClassCleanup, item_name="Delivery", is_stock_item=0)
 
 	def setUp(self):
 		from shopify_integration.tests.test_orders import OrderTestCase
@@ -564,7 +560,7 @@ class TestShippingAsAnItem(FrappeTestCase):
 		# ORD-TEE item its payloads refer to -- then add the Shipping Item on top.
 		OrderTestCase.setUpClass()
 		self.store_doc = frappe.get_doc("Shopify Store", OrderTestCase.store)
-		self.store_doc.shipping_item = "ZZ-FREIGHT"
+		self.store_doc.shipping_item = self.freight
 		self.store_doc.flags.ignore_mandatory = True
 		self.store_doc.save(ignore_permissions=True)
 		frappe.db.commit()
@@ -600,7 +596,7 @@ class TestShippingAsAnItem(FrappeTestCase):
 		so = frappe.get_doc("Sales Order", order_module.create_sales_order(self.store_doc, payload))
 
 		self.assertAlmostEqual(so.grand_total, 218.00, places=2)
-		freight = next(row for row in so.items if row.item_code == "ZZ-FREIGHT")
+		freight = next(row for row in so.items if row.item_code == self.freight)
 		self.assertAlmostEqual(
 			freight.rate, 118.00, places=2, msg="the postage line is gross, like every other line"
 		)
@@ -622,7 +618,7 @@ class TestShippingAsAnItem(FrappeTestCase):
 		so = frappe.get_doc("Sales Order", order_module.create_sales_order(self.store_doc, payload))
 
 		self.assertAlmostEqual(so.grand_total, 132.00, places=2)
-		freight = next(row for row in so.items if row.item_code == "ZZ-FREIGHT")
+		freight = next(row for row in so.items if row.item_code == self.freight)
 		self.assertAlmostEqual(freight.rate, 20.00, places=2, msg="net, with its tax added on top")
 
 	def test_the_shipping_item_is_credited_on_a_refund(self):
@@ -644,8 +640,8 @@ class TestShippingAsAnItem(FrappeTestCase):
 			self.store_doc, credit_note, refund, quantities, "shopMoney"
 		)
 
-		self.assertIn("ZZ-FREIGHT", with_shipping)
-		entry = with_shipping["ZZ-FREIGHT"]
+		self.assertIn(self.freight, with_shipping)
+		entry = with_shipping[self.freight]
 		self.assertEqual(entry["qty"], 1)
 		self.assertEqual(float(entry["rate"]), 20.00, "net, because the invoice was exclusive")
 		self.assertEqual(entry["tax"], 0, "the shipping tax is added by the tax rows, not twice")
@@ -667,7 +663,7 @@ class TestShippingAsAnItem(FrappeTestCase):
 			self.store_doc, inclusive_note, refund, {}, "shopMoney"
 		)
 
-		self.assertEqual(float(with_shipping["ZZ-FREIGHT"]["rate"]), 118.00)
+		self.assertEqual(float(with_shipping[self.freight]["rate"]), 118.00)
 
 	def test_a_refund_with_no_postage_adds_no_line(self):
 		from shopify_integration.inbound import refund as refund_module
@@ -711,7 +707,7 @@ class TestPickingTheRetailPrice(FrappeTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		from shopify_integration.tests.test_integration import with_hsn
+		from shopify_integration.tests.test_integration import fixture_item
 
 		cls.price_list = "ZZ Audit Retail"
 		if not frappe.db.exists("Price List", cls.price_list):
@@ -721,15 +717,7 @@ class TestPickingTheRetailPrice(FrappeTestCase):
 			doc.currency = frappe.defaults.get_global_default("currency") or "INR"
 			doc.insert(ignore_permissions=True)
 
-		cls.item = "ZZ-PRICED"
-		if not frappe.db.exists("Item", cls.item):
-			item = frappe.new_doc("Item")
-			item.item_code = cls.item
-			item.item_name = cls.item
-			item.item_group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
-			item.stock_uom = "Nos"
-			with_hsn(item)
-			item.insert(ignore_permissions=True)
+		cls.item = fixture_item("ZZ-PRICED", cls.addClassCleanup)
 		# No Standard Selling Rate: `current_price` falls back to it, which would mask a
 		# lookup that found nothing.
 		frappe.db.set_value("Item", cls.item, "standard_rate", 0)
@@ -966,7 +954,7 @@ class TestInboundFailuresAreRetried(FrappeTestCase):
 
 	def _event(self, topic="orders/create", status="Error", attempts=0, due="2020-01-01 00:00:00"):
 		log = frappe.new_doc("Shopify Event Log")
-		log.store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+		log.store = a_test_store()
 		log.topic = topic
 		log.webhook_id = f"zz-{frappe.generate_hash(length=10)}"
 		log.status = status
@@ -1151,14 +1139,32 @@ class TestATestOrderOnADevelopmentStore(FrappeTestCase):
 		self.addCleanup(frappe.db.set_value, "Shopify Store", self.store, "import_test_orders", 0)
 
 	def test_off_by_default(self):
-		frappe.db.set_value("Shopify Store", self.store, "import_test_orders", 0)
-		self.assertIsNone(self._fetch({"id": "gid://shopify/Order/t1", "name": "#t1", "test": True}))
+		"""An ordinary skip: somebody tried the checkout on a shop that does not import them."""
+		from shopify_integration.inbound.order import TestOrderNotBooked
 
-	def test_a_store_that_opts_in_gets_them(self):
+		frappe.db.set_value("Shopify Store", self.store, "import_test_orders", 0)
+		with self.assertRaises(TestOrderNotBooked) as caught:
+			self._fetch({"id": "gid://shopify/Order/t1", "name": "#t1", "test": True})
+		self.assertFalse(caught.exception.refused)
+
+	def test_a_development_store_that_opts_in_gets_them(self):
+		from shopify_integration.inbound import order as module
+
 		frappe.db.set_value("Shopify Store", self.store, "import_test_orders", 1)
-		fetched = self._fetch({"id": "gid://shopify/Order/t2", "name": "#t2", "test": True})
+		with patch.object(module, "is_development_store", return_value=True):
+			fetched = self._fetch({"id": "gid://shopify/Order/t2", "name": "#t2", "test": True})
 		self.assertIsNotNone(fetched)
 		self.assertEqual(fetched["name"], "#t2")
+
+	def test_a_real_shop_that_opts_in_still_does_not(self):
+		"""The 3 October fault: ticked on a live shop, and #1001 became real money."""
+		from shopify_integration.inbound import order as module
+
+		frappe.db.set_value("Shopify Store", self.store, "import_test_orders", 1)
+		with patch.object(module, "is_development_store", return_value=False):
+			with self.assertRaises(module.TestOrderNotBooked) as caught:
+				self._fetch({"id": "gid://shopify/Order/t3", "name": "#t3", "test": True})
+		self.assertTrue(caught.exception.refused, "a misconfigured real shop must be an error")
 
 	def test_a_real_order_is_unaffected_either_way(self):
 		for opted_in in (0, 1):

@@ -1,0 +1,11 @@
+# The refunds on one order, by id.
+#
+# Its own query rather than a field on the nightly order list: `refunds` inside a page of a
+# hundred orders is charged per order, and runs past the 1,000-point ceiling. This is asked
+# only for orders Shopify already says were refunded, which on any real shop is a handful.
+query OrderRefunds($id: ID!) {
+  order(id: $id) {
+    id
+    refunds(first: 50) { id }
+  }
+}

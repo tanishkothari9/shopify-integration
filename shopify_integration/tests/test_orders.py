@@ -25,10 +25,23 @@ from shopify_integration.utils import taxes as taxes_module
 ORDER_GID = "gid://shopify/Order/5001"
 
 
-def bag(shop, presentment=None):
+def store_currency() -> str:
+	"""The currency the test company keeps its books in.
+
+	Not a hard-coded "USD". `ensure_company` creates a USD company only on an empty site --
+	which is what CI builds -- and otherwise uses whichever company the site already has. On
+	an INR site every order fixture then billed a USD order to an INR receivable, ERPNext
+	refused it ("Party Account ... currency (INR) and document currency (USD) should be
+	same"), and 24 tests covering orders, refunds and their handlers never ran at all.
+	"""
+	return frappe.get_cached_value("Company", ensure_company(), "default_currency") or "USD"
+
+
+def bag(shop, presentment=None, currency=None):
+	currency = currency or store_currency()
 	return {
-		"shopMoney": {"amount": shop, "currencyCode": "USD"},
-		"presentmentMoney": {"amount": presentment or shop, "currencyCode": "USD"},
+		"shopMoney": {"amount": shop, "currencyCode": currency},
+		"presentmentMoney": {"amount": presentment or shop, "currencyCode": currency},
 	}
 
 
@@ -46,11 +59,12 @@ def build_order(
 	total=None,
 	outstanding="0.00",
 	taxes_included=False,
-	currency="USD",
+	currency=None,
 	customer=None,
 	fulfillments=None,
 ):
 	"""A Shopify order in the shape order_by_id.graphql returns."""
+	currency = currency or store_currency()
 	discounted_price = discounted_price or unit_price
 	from decimal import Decimal
 
@@ -151,9 +165,10 @@ class OrderTestCase(FrappeTestCase):
 		cls.store_doc.flags.ignore_mandatory = True
 		cls.store_doc.save(ignore_permissions=True)
 
-		mapping.write_product_mapping(cls.store, simple_product(sku="ORD-TEE"))
+		# The name the site gave it: a site naming items by series does not call it ORD-TEE.
+		cls.item_code = mapping.write_product_mapping(cls.store, simple_product(sku="ORD-TEE"))["item"]
 		cls.variant_gid = frappe.db.get_value(
-			"Shopify Item Link", {"store": cls.store, "item_code": "ORD-TEE"}, "variant_gid"
+			"Shopify Item Link", {"store": cls.store, "item_code": cls.item_code}, "variant_gid"
 		)
 		frappe.db.commit()
 
@@ -257,7 +272,7 @@ class TestSalesOrder(OrderTestCase):
 		self.assertEqual(so.shopify_order_gid, ORDER_GID)
 		self.assertEqual(so.shopify_order_number, "#1001")
 		self.assertEqual(len(so.items), 1)
-		self.assertEqual(so.items[0].item_code, "ORD-TEE")
+		self.assertEqual(so.items[0].item_code, self.item_code)
 		self.assertEqual(so.items[0].qty, 2)
 
 	def test_total_matches_shopify_exactly(self):
@@ -430,7 +445,7 @@ class TestDeliveryNotes(OrderTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		ensure_stock("ORD-TEE", cls.warehouse, 100)
+		ensure_stock(cls.item_code, cls.warehouse, 100)
 
 	def fulfilment(self, fid, quantity, created="2026-09-02T10:00:00Z"):
 		return {
@@ -511,7 +526,7 @@ class TestCancellation(OrderTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		ensure_stock("ORD-TEE", cls.warehouse, 100)
+		ensure_stock(cls.item_code, cls.warehouse, 100)
 
 	def test_cancelling_an_order_cancels_its_documents(self):
 		payload = self.order(

@@ -138,6 +138,13 @@ class TestTheRealOrder1129(FrappeTestCase):
 		cls.warehouse = frappe.db.get_value("Warehouse", {"company": cls.company, "is_group": 0}, "name")
 		cls.customer = frappe.get_all("Customer", limit=1, pluck="name")[0]
 
+		from shopify_integration.catalogue import mapping
+		from shopify_integration.tests.test_orders import simple_product
+
+		# The name the site gave it: a site naming items by series does not call it ORD-TEE.
+		cls.item_code = mapping.write_product_mapping(cls.store, simple_product(sku="ORD-TEE"))["item"]
+		frappe.db.commit()
+
 	def setUp(self):
 		self.made = []
 
@@ -155,7 +162,9 @@ class TestTheRealOrder1129(FrappeTestCase):
 	def _reserved(self):
 		frappe.db.rollback()
 		return flt(
-			frappe.db.get_value("Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "reserved_qty")
+			frappe.db.get_value(
+				"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "reserved_qty"
+			)
 		)
 
 	def _order(self, gid, qty):
@@ -171,7 +180,7 @@ class TestTheRealOrder1129(FrappeTestCase):
 		doc.append(
 			"items",
 			{
-				"item_code": "ORD-TEE",
+				"item_code": self.item_code,
 				"qty": qty,
 				"rate": 400,
 				"warehouse": self.warehouse,

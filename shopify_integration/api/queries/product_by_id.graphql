@@ -33,6 +33,8 @@ query product($id: ID!) {
           }
           inventoryItem {
             id
+            # Whether Shopify counts stock for it, which decides whether ERPNext should.
+            tracked
             measurement {
               weight {
                 value

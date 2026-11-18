@@ -106,7 +106,7 @@ class RefundTestCase(OrderTestCase):
 		super().setUpClass()
 		frappe.db.set_value("Shopify Store", cls.store, "sync_refunds", 1)
 		cls.store_doc.reload()
-		ensure_stock("ORD-TEE", cls.warehouse, 200)
+		ensure_stock(cls.item_code, cls.warehouse, 200)
 		frappe.db.commit()
 
 	def invoiced_order(self, order_gid, *, fulfil=True, qty=2):
@@ -242,7 +242,7 @@ class TestRestocking(RefundTestCase):
 		"""A delivered order refunded with restock: the units come back."""
 		self.invoiced_order("gid://shopify/Order/9201", qty=2)
 		before = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 
 		refund = build_refund(
@@ -256,7 +256,7 @@ class TestRestocking(RefundTestCase):
 
 		self.assertIsNotNone(result["return_delivery_note"], "a return delivery note is required")
 		after = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 		self.assertEqual(after, before + 2)
 
@@ -264,7 +264,7 @@ class TestRestocking(RefundTestCase):
 		"""The second case the spec names: money back, goods written off."""
 		self.invoiced_order("gid://shopify/Order/9202", qty=2)
 		before = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 
 		refund = build_refund(
@@ -278,7 +278,7 @@ class TestRestocking(RefundTestCase):
 
 		self.assertIsNone(result["return_delivery_note"])
 		after = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 		self.assertEqual(after, before, "damaged goods must not reappear in stock")
 
@@ -289,7 +289,7 @@ class TestRestocking(RefundTestCase):
 		restock, because Shopify is describing its own inventory, not ours."""
 		self.invoiced_order("gid://shopify/Order/9203", fulfil=False, qty=2)
 		before = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 
 		refund = build_refund(
@@ -303,7 +303,7 @@ class TestRestocking(RefundTestCase):
 
 		self.assertIsNone(result["return_delivery_note"])
 		after = frappe.db.get_value(
-			"Bin", {"item_code": "ORD-TEE", "warehouse": self.warehouse}, "actual_qty"
+			"Bin", {"item_code": self.item_code, "warehouse": self.warehouse}, "actual_qty"
 		)
 		self.assertEqual(after, before, "stock that never left must not return")
 		self.assertIsNotNone(result["credit_note"], "the customer is still credited")
@@ -331,6 +331,38 @@ class TestRefundPayment(RefundTestCase):
 		)
 		result = refund_module.create_credit_note(self.store_doc, refund)
 		self.assertIsNotNone(result["payment_entry"])
+
+	def test_the_reversing_payment_is_linked_to_its_credit_note(self):
+		"""reconcile_refund being right is worth nothing if the refund path never calls it:
+		both documents would stay open on the customer's account."""
+		from unittest.mock import patch
+
+		self.invoiced_order("gid://shopify/Order/9304")
+		refund = build_refund(
+			gid="gid://shopify/Refund/9304",
+			order_gid="gid://shopify/Order/9304",
+			variant_gid=self.variant_gid,
+		)
+		with patch.object(refund_module, "reconcile_refund", return_value=None) as linked:
+			result = refund_module.create_credit_note(self.store_doc, refund)
+
+		linked.assert_called_once_with(result["payment_entry"], result["credit_note"])
+		self.assertNotIn("warning", result)
+
+	def test_a_link_erpnext_refuses_is_reported_on_the_result(self):
+		from unittest.mock import patch
+
+		self.invoiced_order("gid://shopify/Order/9305")
+		refund = build_refund(
+			gid="gid://shopify/Refund/9305",
+			order_gid="gid://shopify/Order/9305",
+			variant_gid=self.variant_gid,
+		)
+		with patch.object(refund_module, "reconcile_refund", return_value="could not link them"):
+			result = refund_module.create_credit_note(self.store_doc, refund)
+
+		self.assertIsNotNone(result["payment_entry"], "a refused link must not undo the refund")
+		self.assertIn("could not link them", result.get("warning", ""))
 
 	def test_refund_with_no_transaction_creates_no_payment(self):
 		"""A store-credit exchange is recorded as a refund but moves no money."""
@@ -535,9 +567,10 @@ class TestCreditNoteTotalIsGuarded(OrderTestCase):
 		order_module.create_sales_order(self.store_doc, order)
 		order_module.create_sales_invoice(self.store_doc, order)
 
-		# Shopify says it refunded 10.00 while the lines add up to far more
+		# Shopify values the refunded line at 10.00; at the invoice's rate it is 50.00. The
+		# guard checks the lines, not the cash moved -- a kept restocking fee is legitimate.
 		refund = build_refund(
-			gid="gid://shopify/Refund/9402", order_gid="gid://shopify/Order/9402", qty=1, total="10.00"
+			gid="gid://shopify/Refund/9402", order_gid="gid://shopify/Order/9402", qty=1, subtotal="10.00"
 		)
 
 		with self.assertRaises(frappe.ValidationError) as caught:

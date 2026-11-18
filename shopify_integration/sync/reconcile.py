@@ -23,7 +23,7 @@ import json
 from datetime import timezone
 
 import frappe
-from frappe.utils import add_to_date, cint, get_datetime, get_system_timezone, now_datetime
+from frappe.utils import add_to_date, cint, cstr, get_datetime, get_system_timezone, now_datetime
 
 from shopify_integration.api.client import ShopifyClient, load_query
 from shopify_integration.sync.engine import enqueue_sync
@@ -148,6 +148,9 @@ def reconcile_inventory(store_doc) -> dict:
 					ref_doctype="Shopify Item Link",
 					ref_docname=link.name,
 					payload={"item_code": link.item_code, "location_gid": location_gid},
+					# The nightly drift check is a correction too, for the same reason
+					# detect_drift's is: it must not release a hold a website sale placed.
+					release_hold=False,
 				)
 				if queued:
 					corrected += 1
@@ -260,20 +263,29 @@ def reconcile_orders(store_doc) -> dict:
 
 	client = ShopifyClient.for_store(store_doc.name)
 	checked = missing = replayed = 0
+	behind: dict[str, int] = {"orders/paid": 0, "orders/fulfilled": 0, "refunds/create": 0}
 	details = []
 
 	for node in client.paginate(load_query("orders_since"), {"search": search}, "orders", cost_hint=20):
 		checked += 1
 		order_gid = node.get("id")
-		if node.get("cancelledAt"):
-			# A cancelled order that never reached us has nothing to book.
-			continue
 
 		exists = frappe.db.exists(
 			"Sales Order",
 			{"shopify_store": store_doc.name, "shopify_order_gid": order_gid, "docstatus": ["<", 2]},
 		)
 		if exists:
+			# Present, but possibly behind. An order whose orders/paid or refunds/create job
+			# was lost exists here perfectly well and is still wrong -- unpaid, unshipped or
+			# unrefunded -- and the missing-order check above can never see that.
+			for topic, gid in _behind_on(client, store_doc, node):
+				if _replay(store_doc.name, topic, gid):
+					behind[topic] += 1
+					details.append({"order": node.get("name"), "replayed": topic})
+			continue
+
+		if node.get("cancelledAt"):
+			# A cancelled order that never reached us has nothing to book.
 			continue
 
 		missing += 1
@@ -281,7 +293,92 @@ def reconcile_orders(store_doc) -> dict:
 			replayed += 1
 			details.append({"order": node.get("name"), "gid": order_gid})
 
-	return {"checked": checked, "missing": missing, "replayed": replayed, "examples": details[:20]}
+	return {
+		"checked": checked,
+		"missing": missing,
+		"replayed": replayed,
+		"payments_replayed": behind["orders/paid"],
+		"fulfilments_replayed": behind["orders/fulfilled"],
+		"refunds_replayed": behind["refunds/create"],
+		"examples": details[:20],
+	}
+
+
+#: Shopify's word for an order whose money is in, wholly or partly.
+PAID = frozenset({"PAID", "PARTIALLY_PAID", "PARTIALLY_REFUNDED", "REFUNDED"})
+#: ... and for one whose money has, at least partly, gone back.
+REFUNDED = frozenset({"PARTIALLY_REFUNDED", "REFUNDED"})
+#: ... and for one that has, at least partly, shipped.
+SHIPPED = frozenset({"FULFILLED", "PARTIALLY_FULFILLED"})
+
+
+def _behind_on(client, store_doc, node: dict) -> list[tuple[str, str]]:
+	"""(topic, gid) for each thing Shopify has done to this order that ERPNext has not.
+
+	Only the three that cost money or stock when missed: a payment with no invoice, a
+	shipment with no delivery note, and a refund with no credit note. Each is judged from a
+	document that exists or does not, so a second run finds nothing to do.
+	"""
+	order_gid = cstr(node.get("id"))
+	financial = cstr(node.get("displayFinancialStatus")).upper()
+	fulfilment = cstr(node.get("displayFulfillmentStatus")).upper()
+	link = {"shopify_store": store_doc.name, "shopify_order_gid": order_gid, "docstatus": 1}
+	found: list[tuple[str, str]] = []
+
+	if store_doc.sync_invoices and financial in PAID and not node.get("cancelledAt"):
+		if not frappe.db.exists("Sales Invoice", dict(link, is_return=0)):
+			found.append(("orders/paid", order_gid))
+
+	if store_doc.sync_delivery_notes and fulfilment in SHIPPED and not node.get("cancelledAt"):
+		if not frappe.db.exists("Delivery Note", dict(link, is_return=0)):
+			found.append(("orders/fulfilled", order_gid))
+
+	# Refunds even on a cancelled order: cancelling with "refund later" is exactly how a
+	# refund ends up arriving on its own, after the cancellation.
+	if store_doc.sync_refunds and financial in REFUNDED:
+		data = client.execute(load_query("order_refunds"), {"id": order_gid}, cost_hint=5)
+		for refund in (data.get("order") or {}).get("refunds") or []:
+			refund_gid = refund.get("id")
+			if refund_gid and not frappe.db.exists(
+				"Sales Invoice",
+				{"shopify_store": store_doc.name, "shopify_refund_gid": refund_gid, "docstatus": 1},
+			):
+				found.append(("refunds/create", refund_gid))
+
+	return found
+
+
+def _replay(store: str, topic: str, gid: str) -> bool:
+	"""Feed one missed event back through its ordinary handler, at most once per gid.
+
+	The event log's unique webhook id is the dedupe, as it is for missing orders, so a
+	second night that still sees the same gap does not queue it again while the first is in
+	flight -- and if that first replay failed, it is in the log as an Error for a person.
+	"""
+	from shopify_integration.inbound.webhook import TOPIC_HANDLERS
+
+	webhook_id = f"reconcile::{topic}::{gid}"
+	if frappe.db.exists("Shopify Event Log", {"webhook_id": webhook_id}):
+		return False
+
+	log = frappe.new_doc("Shopify Event Log")
+	log.store = store
+	log.webhook_id = webhook_id
+	log.topic = topic
+	log.payload = json.dumps({"admin_graphql_api_id": gid, "id": _numeric(gid)})
+	log.status = "Queued"
+	log.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+	frappe.enqueue(
+		TOPIC_HANDLERS[topic],
+		queue="long",
+		job_id=f"shopify_replay::{log.name}",
+		deduplicate=True,
+		enqueue_after_commit=True,
+		event_log=log.name,
+	)
+	return True
 
 
 def _replay_order(store: str, node: dict) -> bool:

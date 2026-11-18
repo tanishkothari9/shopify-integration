@@ -316,6 +316,21 @@ def erpnext_owns_content(store: str, item_code: str) -> bool:
 	return bool(frappe.db.get_value("Item", subject, "publish_to_shopify"))
 
 
+def _stock_item(*variants: dict) -> int:
+	"""Whether an Item created from these Shopify variants should keep stock in ERPNext.
+
+	Set explicitly rather than left to the site's default. A site whose Stock Settings make
+	new items non-stock otherwise imported every Shopify product as something inventory sync
+	can never track -- and it said nothing, because pushing stock for a non-stock item is
+	simply skipped. Shopify's own `tracked` decides; a payload that does not say counts as
+	tracked, since keeping stock is what this app exists to do.
+	"""
+	for variant in variants:
+		if (variant.get("inventoryItem") or {}).get("tracked", True) is not False:
+			return 1
+	return 0
+
+
 def _upsert_item(item_code: str, product: dict, variant: dict, item_group: str, store: str):
 	existing = frappe.db.exists("Item", item_code)
 	item = frappe.get_doc("Item", item_code) if existing else frappe.new_doc("Item")
@@ -325,6 +340,7 @@ def _upsert_item(item_code: str, product: dict, variant: dict, item_group: str, 
 		item.item_code = item_code
 		item.item_group = item_group
 		item.stock_uom = default_stock_uom()
+		item.is_stock_item = _stock_item(variant)
 		_apply_default_hsn(item, store)
 
 	if not erpnext_owns_content(store, item_code):
@@ -384,6 +400,9 @@ def _upsert_template(template_code: str, product: dict, attributes: list[str], i
 		item.item_group = item_group
 		item.stock_uom = default_stock_uom()
 		item.has_variants = 1
+		# From the variants, because ERPNext copies it down to them: a template and its
+		# variants that disagree is refused.
+		item.is_stock_item = _stock_item(*(product.get("variants") or [{}]))
 		_apply_default_hsn(item, store)
 
 	if not erpnext_owns_content(store, template_code):
@@ -411,6 +430,7 @@ def _upsert_variant_item(item_code: str, template, product: dict, variant: dict,
 		item.variant_of = template.name
 		item.item_group = template.item_group
 		item.stock_uom = template.stock_uom
+		item.is_stock_item = template.is_stock_item
 		_apply_default_hsn(item, store)
 
 	if not erpnext_owns_content(store, item_code):

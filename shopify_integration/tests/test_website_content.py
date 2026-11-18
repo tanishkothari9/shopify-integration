@@ -43,8 +43,11 @@ class ContentCase(FrappeTestCase):
 		frappe.db.commit()
 
 	def setUp(self):
+		from shopify_integration.tests.test_integration import publish_only_to
+
 		self.made = []
 		self.addCleanup(self._clean)
+		publish_only_to(self, self.store)
 		self.store_doc = frappe.get_cached_doc("Shopify Store", self.store)
 
 	def _clean(self):
@@ -76,7 +79,8 @@ class ContentCase(FrappeTestCase):
 		with_hsn(doc)
 		doc.flags.ignore_mandatory = True
 		doc.insert(ignore_permissions=True)
-		self.made.append(("Item", code))
+		# The name the site gave it: a site naming items by series renames the code asked for.
+		self.made.append(("Item", doc.name))
 		frappe.db.commit()
 		return doc
 

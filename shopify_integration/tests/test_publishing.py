@@ -155,7 +155,12 @@ class TestTheDecisionIsMadeOnce(FrappeTestCase):
 
 	def _link(self, item_code="ZZ-PUB-A", variant="gid://shopify/ProductVariant/A"):
 		if not hasattr(self, "store"):
-			self.store = frappe.get_all("Shopify Store", limit=1, pluck="name")[0]
+			from shopify_integration.tests.test_integration import a_test_store
+
+			self.store = a_test_store()
+		# Runs after the deletes below: the link is committed, so an uncommitted delete would
+		# be rolled back and leave it for the next run to trip over.
+		self.addCleanup(frappe.db.commit)
 		if not frappe.db.exists("Item", item_code):
 			item = frappe.new_doc("Item")
 			item.item_code = item_code
@@ -164,6 +169,8 @@ class TestTheDecisionIsMadeOnce(FrappeTestCase):
 			item.stock_uom = "Nos"
 			with_hsn(item)
 			item.insert(ignore_permissions=True)
+			# The name the site gave it: a site naming items by series renames the code asked for.
+			item_code = item.name
 			self.addCleanup(frappe.delete_doc, "Item", item_code, force=True, ignore_permissions=True)
 
 		doc = frappe.new_doc("Shopify Item Link")
@@ -307,6 +314,10 @@ class TestTheWiring(FrappeTestCase):
 			item.stock_uom = "Nos"
 			with_hsn(item)
 			item.insert(ignore_permissions=True)
+			# The name the site gave it: a site naming items by series renames the code asked for.
+			code = item.name
+			self.addCleanup(frappe.db.commit)
+			self.addCleanup(frappe.delete_doc, "Item", code, force=True, ignore_permissions=True)
 		for link in frappe.get_all(
 			"Shopify Item Link", filters={"store": self.store, "item_code": code}, pluck="name"
 		):
@@ -340,25 +351,25 @@ class TestTheWiring(FrappeTestCase):
 
 		from shopify_integration.outbound import product as product_module
 
-		self._item("ZZ-WIRE-TPL")
-		self._item("ZZ-WIRE-B")
-		self._item("ZZ-WIRE-C")
+		template = self._item("ZZ-WIRE-TPL")
+		first = self._item("ZZ-WIRE-B")
+		second = self._item("ZZ-WIRE-C")
 		product = {
 			"id": "gid://shopify/Product/wire-bc",
 			"variants": [
-				{"id": "gid://shopify/ProductVariant/wire-b", "sku": "ZZ-WIRE-B"},
-				{"id": "gid://shopify/ProductVariant/wire-c", "sku": "ZZ-WIRE-C"},
+				{"id": "gid://shopify/ProductVariant/wire-b", "sku": first},
+				{"id": "gid://shopify/ProductVariant/wire-c", "sku": second},
 			],
 		}
 		with patch.object(product_module, "push_initial_state") as pushed:
 			product_module._link_variants(
 				self.store,
-				"ZZ-WIRE-TPL",
+				template,
 				product,
-				[{"item_code": "ZZ-WIRE-B"}, {"item_code": "ZZ-WIRE-C"}],
+				[{"item_code": first}, {"item_code": second}],
 			)
 
-		self.assertEqual([call[0][1] for call in pushed.call_args_list], ["ZZ-WIRE-B", "ZZ-WIRE-C"])
+		self.assertEqual([call[0][1] for call in pushed.call_args_list], [first, second])
 
 	def test_a_product_created_active_is_published(self):
 		"""The create path has to hand the product to the Online Store; otherwise every

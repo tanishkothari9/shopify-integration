@@ -41,15 +41,16 @@ class PriceTestCase(OrderTestCase):
 		frappe.db.commit()
 
 	def setUp(self):
-		frappe.db.delete("Shopify Sync Queue")
+		# This store's rows only. On a working site the rest of the queue is real work.
+		frappe.db.delete("Shopify Sync Queue", {"store": self.store})
 
 	def set_price(self, rate, price_list=None):
 		price_list = price_list or self.price_list
 		existing = frappe.db.get_value(
-			"Item Price", {"item_code": "ORD-TEE", "price_list": price_list}, "name"
+			"Item Price", {"item_code": self.item_code, "price_list": price_list}, "name"
 		)
 		doc = frappe.get_doc("Item Price", existing) if existing else frappe.new_doc("Item Price")
-		doc.item_code = "ORD-TEE"
+		doc.item_code = self.item_code
 		doc.price_list = price_list
 		doc.selling = 1
 		doc.price_list_rate = rate
@@ -66,22 +67,26 @@ class TestPriceTriggers(PriceTestCase):
 			"Shopify Sync Queue", filters={"operation": "price"}, fields=["dedupe_key", "ref_docname"]
 		)
 		self.assertEqual(len(rows), 1)
-		self.assertEqual(rows[0].dedupe_key, f"price:{self.store}:ORD-TEE")
-		self.assertEqual(rows[0].ref_docname, "ORD-TEE")
+		self.assertEqual(rows[0].dedupe_key, f"price:{self.store}:{self.item_code}")
+		self.assertEqual(rows[0].ref_docname, self.item_code)
 
 	def test_a_price_on_another_list_is_ignored(self):
 		"""A wholesale or cost price must never reach a shop's public listing."""
 		with patch.object(engine, "schedule_drain"):
 			self.set_price(12.00, price_list=self.other_list)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "price"}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "price"}), 0
+		)
 
 	def test_repeated_edits_coalesce(self):
 		with patch.object(engine, "schedule_drain"):
 			for rate in (10, 20, 30):
 				self.set_price(rate)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "price"}), 1)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "price"}), 1
+		)
 
 	def test_sync_prices_off_does_not_queue(self):
 		frappe.db.set_value("Shopify Store", self.store, "sync_prices", 0)
@@ -89,28 +94,27 @@ class TestPriceTriggers(PriceTestCase):
 		try:
 			with patch.object(engine, "schedule_drain"):
 				self.set_price(77.00)
-			self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "price"}), 0)
+			self.assertEqual(
+				frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "price"}), 0
+			)
 		finally:
 			frappe.db.set_value("Shopify Store", self.store, "sync_prices", 1)
 			frappe.clear_cache(doctype="Shopify Store")
 
 	def test_unlinked_item_does_not_queue(self):
+		from shopify_integration.tests.test_integration import fixture_item
+
 		doc = frappe.new_doc("Item Price")
-		doc.item_code = "NOT-ON-SHOPIFY"
+		doc.item_code = fixture_item("NOT-ON-SHOPIFY", self.addCleanup)
 		doc.price_list = self.price_list
 		doc.selling = 1
 		doc.price_list_rate = 5
-		if not frappe.db.exists("Item", "NOT-ON-SHOPIFY"):
-			item = frappe.new_doc("Item")
-			item.item_code = "NOT-ON-SHOPIFY"
-			item.item_group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
-			item.stock_uom = "Nos"
-			with_hsn(item)
-			item.insert(ignore_permissions=True)
 		with patch.object(engine, "schedule_drain"):
 			doc.insert(ignore_permissions=True)
 
-		self.assertEqual(frappe.db.count("Shopify Sync Queue", {"operation": "price"}), 0)
+		self.assertEqual(
+			frappe.db.count("Shopify Sync Queue", {"store": self.store, "operation": "price"}), 0
+		)
 
 	def test_the_hook_is_registered(self):
 		"""More than one handler listens now -- the price decides the tax band too -- so this
@@ -131,7 +135,7 @@ class TestPriceTriggers(PriceTestCase):
 				}
 			}
 		)
-		rows = [{"ref_docname": "ORD-TEE", "dedupe_key": f"price:{self.store}:ORD-TEE"}]
+		rows = [{"ref_docname": self.item_code, "dedupe_key": f"price:{self.store}:{self.item_code}"}]
 
 		with patch.object(price_module.ShopifyClient, "for_store", return_value=client):
 			price_module.push_prices(self.store, rows)
@@ -150,7 +154,8 @@ class TestPriceTriggers(PriceTestCase):
 		client = FakeClient({"productVariantsBulkUpdate": {"productVariantsBulkUpdate": {"userErrors": []}}})
 		with patch.object(price_module.ShopifyClient, "for_store", return_value=client):
 			price_module.push_prices(
-				self.store, [{"ref_docname": "ORD-TEE", "dedupe_key": f"price:{self.store}:ORD-TEE"}]
+				self.store,
+				[{"ref_docname": self.item_code, "dedupe_key": f"price:{self.store}:{self.item_code}"}],
 			)
 
 		self.assertEqual(client.calls[0]["variables"]["variants"][0]["price"], "88.50")
@@ -158,7 +163,7 @@ class TestPriceTriggers(PriceTestCase):
 	def test_an_item_with_no_price_is_skipped_rather_than_zeroed(self):
 		"""Sending 0 would zero the product on Shopify, which is far worse than doing nothing."""
 		existing = frappe.db.get_value(
-			"Item Price", {"item_code": "ORD-TEE", "price_list": self.price_list}, "name"
+			"Item Price", {"item_code": self.item_code, "price_list": self.price_list}, "name"
 		)
 		if existing:
 			frappe.delete_doc("Item Price", existing, force=True, ignore_permissions=True)
@@ -166,7 +171,8 @@ class TestPriceTriggers(PriceTestCase):
 		client = FakeClient({"productVariantsBulkUpdate": {"productVariantsBulkUpdate": {"userErrors": []}}})
 		with patch.object(price_module.ShopifyClient, "for_store", return_value=client):
 			price_module.push_prices(
-				self.store, [{"ref_docname": "ORD-TEE", "dedupe_key": f"price:{self.store}:ORD-TEE"}]
+				self.store,
+				[{"ref_docname": self.item_code, "dedupe_key": f"price:{self.store}:{self.item_code}"}],
 			)
 
 		self.assertEqual(client.calls, [], "no price means no call at all")
@@ -179,7 +185,8 @@ class TestPriceTriggers(PriceTestCase):
 		client = FakeClient({"productVariantsBulkUpdate": {"productVariantsBulkUpdate": {"userErrors": []}}})
 		with patch.object(price_module.ShopifyClient, "for_store", return_value=client):
 			price_module.push_prices(
-				self.store, [{"ref_docname": "ORD-TEE", "dedupe_key": f"price:{self.store}:ORD-TEE"}]
+				self.store,
+				[{"ref_docname": self.item_code, "dedupe_key": f"price:{self.store}:{self.item_code}"}],
 			)
 
 		self.assertNotIn("compareAtPrice", client.calls[0]["variables"]["variants"][0])
@@ -224,7 +231,7 @@ class TestOneBadItemDoesNotSinkTheBatch(PriceTestCase):
 			self.set_price(44.50)
 
 		rows = [
-			{"ref_docname": "ORD-TEE", "dedupe_key": f"price:{self.store}:ORD-TEE"},
+			{"ref_docname": self.item_code, "dedupe_key": f"price:{self.store}:{self.item_code}"},
 			{"ref_docname": "NEVER-MAPPED-ITEM", "dedupe_key": f"price:{self.store}:NEVER-MAPPED-ITEM"},
 		]
 
@@ -260,6 +267,8 @@ class TestTheItemCarriesAPriceToo(PriceTestCase):
 			doc.stock_uom = "Nos"
 			with_hsn(doc)
 			doc.insert(ignore_permissions=True)
+			# The name the site gave it: a site naming items by series renames the code asked for.
+			self.item = doc.name
 		frappe.db.delete("Item Price", {"item_code": self.item})
 		frappe.db.set_value("Item", self.item, "standard_rate", 0, update_modified=False)
 		frappe.db.commit()
