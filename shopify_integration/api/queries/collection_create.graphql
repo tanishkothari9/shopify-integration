@@ -1,0 +1,17 @@
+# A manual collection: no ruleSet, so its products are the ones put in it.
+#
+# Shopify creates it unpublished. It is put on the Online Store with publishablePublish
+# straight afterwards, or customers could not see it.
+mutation collectionCreate($input: CollectionInput!) {
+  collectionCreate(input: $input) {
+    collection {
+      id
+      title
+      handle
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}

@@ -213,12 +213,17 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# adjusting an item's *weight* replaced "Banarasi Silk Saree, Festive Edition" with
 			# the plain item name, and wiped the marketing HTML under it.
 			#
-			# Whether the item is sellable is ERPNext's to say, so status still goes.
+			# Whether the item is sellable is ERPNext's to say, so status still goes -- except
+			# that a product with no price is not sellable either. Sending ACTIVE for one put
+			# it live at 0.00: the create path made it DRAFT, and its own follow-up pass a few
+			# seconds later flipped it ACTIVE and published it. With no price, Shopify's status
+			# is left as it is; the save after it is priced takes it live.
 			store_doc = frappe.get_cached_doc("Shopify Store", store)
-			payload = {
-				"id": link.product_gid,
-				"status": "ARCHIVED" if _product_is_dead(subject, item) else "ACTIVE",
-			}
+			payload = {"id": link.product_gid}
+			if _product_is_dead(subject, item):
+				payload["status"] = "ARCHIVED"
+			elif _product_is_priced(store_doc, link.product_gid):
+				payload["status"] = "ACTIVE"
 
 			# The storefront copy, and the manual collections it belongs to, folded into the
 			# same mutation. ERPNext is the master for all of it; where a field is empty the
@@ -238,7 +243,7 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# publishing -- one created before it did so. Once the decision is recorded, no later
 			# save costs an extra call, and none revisits it: a product that is ACTIVE and off the
 			# channel was taken off by the merchant, and an ERPNext save must not overrule that.
-			pending = payload["status"] == "ACTIVE" and not _publish_decided(store, link.product_gid)
+			pending = payload.get("status") == "ACTIVE" and not _publish_decided(store, link.product_gid)
 			was = _shopify_status(client, link.product_gid) if pending else None
 
 			client.execute(load_query("product_update"), {"product": payload}, cost_hint=10)
@@ -295,6 +300,21 @@ def _product_is_dead(subject: str, item) -> bool:
 
 	children = frappe.get_all("Item", filters={"variant_of": subject}, pluck="disabled")
 	return bool(children) and all(children)
+
+
+def _product_is_priced(store_doc, product_gid: str) -> bool:
+	"""Whether anything on this Shopify product has a price in ERPNext.
+
+	Asked of the variants that are actually on the product, through their links, because
+	those are what Shopify would sell. The template's own row carries no price and is left
+	out; one priced variant is enough, as it is when the product is created.
+	"""
+	codes = frappe.get_all(
+		"Shopify Item Link",
+		filters={"store": store_doc.name, "product_gid": product_gid, "is_template": 0},
+		pluck="item_code",
+	)
+	return any(_selling_price(code, store_doc) is not None for code in codes)
 
 
 # --------------------------------------------------------------------------------------

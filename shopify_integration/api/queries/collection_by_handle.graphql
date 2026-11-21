@@ -1,0 +1,12 @@
+# One collection by its handle, so creating a collection can be asked twice and make one.
+#
+# `ruleSet` is what makes a collection automatic. One with rules decides its own membership,
+# and products cannot be added to it by hand.
+query CollectionByHandle($handle: String!) {
+  collectionByIdentifier(identifier: { handle: $handle }) {
+    id
+    title
+    handle
+    ruleSet { appliedDisjunctively }
+  }
+}

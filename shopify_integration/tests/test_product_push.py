@@ -95,7 +95,10 @@ class TestStorefrontCopyIsLeftAlone(ProductPushTestCase):
 	def test_it_still_tells_shopify_whether_the_item_is_sellable(self):
 		"""Leaving the copy alone must not cost us the one field ERPNext does own."""
 		self._set_titles(0)
-		self.assertEqual(self._push()["status"], "ACTIVE")
+		# Priced, because ACTIVE is only ever sent for a product with a price: one without
+		# went live at 0.00 (see test_unpriced_stays_draft).
+		with patch.object(product_module, "_selling_price", return_value=550):
+			self.assertEqual(self._push()["status"], "ACTIVE")
 
 		frappe.db.set_value("Item", self.item_code, "disabled", 1)
 		frappe.db.commit()
