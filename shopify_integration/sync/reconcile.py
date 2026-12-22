@@ -35,24 +35,44 @@ from shopify_integration.sync.engine import enqueue_sync
 #: else -- failed on its first page for every store and was swallowed by the caller.
 LEVELS_PAGE = 15
 
-#: How far back to look for missed orders when a store has never been reconciled.
-FIRST_RUN_LOOKBACK_DAYS = 7
+#: How far back the nightly check looks at orders -- by when they last *changed*, not when
+#: they were placed. A payment, a shipment or a refund on an older order changes it, so the
+#: window still sees the order; with `created_at` from the last run, an order placed the night
+#: before was never looked at again, and a payment or refund that went missing stayed missing.
+ORDER_LOOKBACK_DAYS = 14
+
+#: When nights were missed, how far back the window may stretch to cover them.
+MAX_CATCH_UP_DAYS = 60
+
+#: A store's nightly run is its own job on the long queue. The scheduler's default queue
+#: kills a job at 300 seconds, which a catalogue of several thousand products can outlast.
+RECONCILE_TIMEOUT_SECONDS = 3600
 
 
 def reconcile_all_stores() -> dict:
-	"""Scheduled entry point: reconcile every enabled store."""
+	"""Scheduled entry point: one long-queue job per enabled store."""
 	summary = {}
 	for store in frappe.get_all(
 		"Shopify Store", filters={"enabled": 1, "reconcile_enabled": 1}, pluck="name"
 	):
-		try:
-			summary[store] = reconcile_store(store)
-		except Exception:
-			frappe.log_error(
-				title=f"Shopify reconciliation failed for {store}", message=frappe.get_traceback()
-			)
-			summary[store] = {"error": True}
+		frappe.enqueue(
+			"shopify_integration.sync.reconcile.run_store_reconciliation",
+			queue="long",
+			timeout=RECONCILE_TIMEOUT_SECONDS,
+			job_id=f"shopify_reconcile::{store}",
+			deduplicate=True,
+			store=store,
+		)
+		summary[store] = "queued"
 	return summary
+
+
+def run_store_reconciliation(store: str) -> dict:
+	try:
+		return reconcile_store(store)
+	except Exception:
+		frappe.log_error(title=f"Shopify reconciliation failed for {store}", message=frappe.get_traceback())
+		return {"error": True}
 
 
 def reconcile_store(store: str) -> dict:
@@ -60,12 +80,19 @@ def reconcile_store(store: str) -> dict:
 	store_doc = frappe.get_cached_doc("Shopify Store", store)
 	started = now_datetime()
 
-	result = {
-		"started_on": str(started),
-		"inventory": reconcile_inventory(store_doc),
-		"orders": reconcile_orders(store_doc),
-		"collections": reconcile_collections(store_doc),
-	}
+	# Orders first. A sold piece is reserved by its Sales Order; replaying a missed order
+	# before the stock check means the check holds back any raise for that order's items
+	# (see inbound/open_orders.py) instead of putting the sold piece back on sale.
+	#
+	# Each step is committed as it finishes, so the stock corrections are kept whatever
+	# happens to the slower steps after them.
+	result: dict = {"started_on": str(started)}
+	result["orders"] = reconcile_orders(store_doc)
+	frappe.db.commit()
+	result["inventory"] = reconcile_inventory(store_doc)
+	frappe.db.commit()
+	result["collections"] = reconcile_collections(store_doc)
+	frappe.db.commit()
 
 	frappe.db.set_value(
 		"Shopify Store",
@@ -76,7 +103,9 @@ def reconcile_store(store: str) -> dict:
 	frappe.db.commit()
 
 	corrections = (
-		result["inventory"]["corrected"] + result["orders"]["replayed"] + result["collections"]["corrected"]
+		result["inventory"].get("corrected", 0)
+		+ result["orders"].get("replayed", 0)
+		+ result["collections"].get("queued", 0)
 	)
 	if corrections:
 		# Worth a log line even on success: a rising correction count over successive runs is
@@ -213,12 +242,11 @@ def reconcile_collections(store_doc) -> dict:
 	storefront -- which is the kind of error nobody notices until a return is filed. A no-op
 	on any store that has not mapped any collections.
 	"""
-	from shopify_integration.outbound.collections import sync_item_collections, tax_collection_map
+	from shopify_integration.outbound.collections import enqueue_for_item, tax_collection_map
 
 	if not tax_collection_map(store_doc):
-		return {"checked": 0, "corrected": 0, "skipped": "no tax collection map"}
+		return {"checked": 0, "queued": 0, "skipped": "no tax collection map"}
 
-	client = ShopifyClient.for_store(store_doc.name)
 	products = frappe.get_all(
 		"Shopify Item Link",
 		filters={"store": store_doc.name, "product_gid": ["is", "set"]},
@@ -228,24 +256,15 @@ def reconcile_collections(store_doc) -> dict:
 	# One product per membership, so a template's variants are not each checked separately.
 	subjects = sorted({row.template_item or row.item_code for row in products})
 
-	checked = corrected = 0
-	warnings = []
+	# Through the queue, at sweep priority, rather than two API calls per product here. Done
+	# inline it was hours of calls for a catalogue of thousands, inside one scheduled job --
+	# killed long before the end, and taking the uncommitted stock corrections with it.
+	checked = queued = 0
 	for item_code in subjects:
 		checked += 1
-		try:
-			outcome = sync_item_collections(client, store_doc, item_code)
-		except Exception as exc:
-			warnings.append(f"{item_code}: {exc}")
-			continue
-		if outcome.get("warning"):
-			warnings.append(outcome["warning"])
-		elif outcome.get("added") or outcome.get("removed"):
-			corrected += 1
-
-	result = {"checked": checked, "corrected": corrected}
-	if warnings:
-		result["warnings"] = warnings[:20]
-	return result
+		if enqueue_for_item(store_doc.name, item_code, sweep=True):
+			queued += 1
+	return {"checked": checked, "queued": queued}
 
 
 def reconcile_orders(store_doc) -> dict:
@@ -258,8 +277,13 @@ def reconcile_orders(store_doc) -> dict:
 	if not store_doc.sync_orders:
 		return {"checked": 0, "missing": 0, "replayed": 0, "skipped": "sync_orders is off"}
 
-	since = store_doc.last_reconciled_on or add_to_date(now_datetime(), days=-FIRST_RUN_LOOKBACK_DAYS)
-	search = f"created_at:>='{_as_utc(since)}'"
+	since = add_to_date(now_datetime(), days=-ORDER_LOOKBACK_DAYS, as_datetime=True)
+	last = store_doc.last_reconciled_on
+	if last and get_datetime(last) < since:
+		since = max(
+			get_datetime(last), add_to_date(now_datetime(), days=-MAX_CATCH_UP_DAYS, as_datetime=True)
+		)
+	search = f"updated_at:>='{_as_utc(since)}'"
 
 	client = ShopifyClient.for_store(store_doc.name)
 	checked = missing = replayed = 0
@@ -292,6 +316,13 @@ def reconcile_orders(store_doc) -> dict:
 		if _replay_order(store_doc.name, node):
 			replayed += 1
 			details.append({"order": node.get("name"), "gid": order_gid})
+			# And everything that happened to it since: an order whose create was lost is
+			# almost always paid, and replaying the create alone left it with no invoice. Each
+			# is its own event; one that runs before the order has imported fails and is
+			# picked up again by the retry sweep a couple of minutes later.
+			for topic, gid in _behind_on(client, store_doc, node):
+				if _replay(store_doc.name, topic, gid):
+					behind[topic] += 1
 
 	return {
 		"checked": checked,
@@ -357,9 +388,47 @@ def _replay(store: str, topic: str, gid: str) -> bool:
 	"""
 	from shopify_integration.inbound.webhook import TOPIC_HANDLERS
 
-	webhook_id = f"reconcile::{topic}::{gid}"
-	if frappe.db.exists("Shopify Event Log", {"webhook_id": webhook_id}):
+	log = _replay_log(store, topic, gid, f"reconcile::{topic}::{gid}")
+	if not log:
 		return False
+
+	frappe.enqueue(
+		TOPIC_HANDLERS[topic],
+		queue="long",
+		job_id=f"shopify_replay::{log}",
+		deduplicate=True,
+		enqueue_after_commit=True,
+		event_log=log,
+	)
+	return True
+
+
+def _replay_log(store: str, topic: str, gid: str, webhook_id: str) -> str | None:
+	"""The event log to replay through, or None when there is nothing to do.
+
+	The webhook id is unique, so it is what keeps a gap seen two nights running from being
+	queued twice. But it used to keep it from being queued *ever* again: a replay that failed
+	and gave up stayed given up, and every later night saw the same gap and did nothing. A
+	log that is in flight, being retried, or done is left alone; one that has stopped
+	trying is given a fresh start.
+	"""
+	existing = frappe.db.get_value(
+		"Shopify Event Log",
+		{"webhook_id": webhook_id},
+		["name", "status", "next_attempt_at"],
+		as_dict=True,
+	)
+	if existing:
+		if existing.status != "Error" or existing.next_attempt_at:
+			return None
+		frappe.db.set_value(
+			"Shopify Event Log",
+			existing.name,
+			{"status": "Queued", "attempts": 0, "traceback": None, "next_attempt_at": None},
+			update_modified=False,
+		)
+		frappe.db.commit()
+		return existing.name
 
 	log = frappe.new_doc("Shopify Event Log")
 	log.store = store
@@ -369,16 +438,7 @@ def _replay(store: str, topic: str, gid: str) -> bool:
 	log.status = "Queued"
 	log.insert(ignore_permissions=True)
 	frappe.db.commit()
-
-	frappe.enqueue(
-		TOPIC_HANDLERS[topic],
-		queue="long",
-		job_id=f"shopify_replay::{log.name}",
-		deduplicate=True,
-		enqueue_after_commit=True,
-		event_log=log.name,
-	)
-	return True
+	return log.name
 
 
 def _replay_order(store: str, node: dict) -> bool:
@@ -388,28 +448,18 @@ def _replay_order(store: str, node: dict) -> bool:
 	finds the same order still missing will not queue it twice while the first attempt is in
 	flight.
 	"""
-	order_gid = node.get("id")
-	webhook_id = f"reconcile::{order_gid}"
-
-	if frappe.db.exists("Shopify Event Log", {"webhook_id": webhook_id}):
+	order_gid = cstr(node.get("id"))
+	log = _replay_log(store, "orders/create", order_gid, f"reconcile::{order_gid}")
+	if not log:
 		return False
-
-	log = frappe.new_doc("Shopify Event Log")
-	log.store = store
-	log.webhook_id = webhook_id
-	log.topic = "orders/create"
-	log.payload = json.dumps({"admin_graphql_api_id": order_gid, "id": _numeric(order_gid)})
-	log.status = "Queued"
-	log.insert(ignore_permissions=True)
-	frappe.db.commit()
 
 	frappe.enqueue(
 		"shopify_integration.inbound.order.on_order_create",
 		queue="long",
-		job_id=f"shopify_replay::{log.name}",
+		job_id=f"shopify_replay::{log}",
 		deduplicate=True,
 		enqueue_after_commit=True,
-		event_log=log.name,
+		event_log=log,
 	)
 	return True
 

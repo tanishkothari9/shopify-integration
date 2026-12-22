@@ -309,6 +309,9 @@ def requeue_lost_events(limit: int = 50) -> int:
 				},
 				update_modified=False,
 			)
+			from shopify_integration.alerts import event_gave_up
+
+			event_gave_up(row.name)
 			continue
 
 		frappe.db.set_value("Shopify Event Log", row.name, {"attempts": attempts}, update_modified=False)

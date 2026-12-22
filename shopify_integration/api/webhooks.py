@@ -18,6 +18,8 @@ is disabled. Users are never asked to configure webhooks by hand.
 
 from __future__ import annotations
 
+import frappe
+
 from shopify_integration.api.client import ShopifyClient, load_query
 
 #: Topics this app subscribes to, in slash form (spec §8.2).
@@ -160,3 +162,86 @@ def unregister(client: ShopifyClient, topics: tuple[str, ...] = REQUIRED_TOPICS)
 			client.execute(load_query("webhook_subscription_delete"), {"id": node["id"]}, cost_hint=10)
 			removed.append(topic)
 	return {"removed": removed}
+
+
+def check_all_stores() -> dict:
+	"""Hourly: every enabled store still has every topic, at this site's address.
+
+	Subscriptions were registered once, when a store was switched on, and never looked at
+	again. One deleted in the Shopify admin, or lost when Shopify gave up on a failing
+	endpoint, meant orders silently stopped arriving. This adds back only what is missing
+	-- a topic with a subscription at the right address is left alone, so the check never
+	makes a duplicate -- and says so when it cannot.
+	"""
+	checked = {}
+	for store in frappe.get_all("Shopify Store", filters={"enabled": 1}, pluck="name"):
+		try:
+			checked[store] = check_store(store)
+		except Exception:
+			frappe.log_error(title=f"Shopify webhook check failed for {store}")
+			_alert(
+				store, "The hourly check could not read this store's subscriptions; the Error Log has why."
+			)
+			checked[store] = {"error": True}
+	return checked
+
+
+def check_store(store: str) -> dict:
+	from frappe.utils import get_url
+
+	client = ShopifyClient.for_store(store)
+	site_url = get_url()
+	target = callback_url(site_url)
+	existing = existing_subscriptions(client)
+	missing = tuple(
+		topic
+		for topic in REQUIRED_TOPICS
+		if not any(
+			(node.get("endpoint") or {}).get("callbackUrl") == target for node in existing.get(topic) or []
+		)
+	)
+	if not missing:
+		return {"missing": []}
+
+	if not target.startswith("https://"):
+		# Not an address Shopify can reach, so registering it would move working
+		# subscriptions somewhere dead. Say so instead.
+		_alert(
+			store,
+			f"{len(missing)} webhook topic(s) are missing ({', '.join(missing)}), and this site's own "
+			f"address ({target}) is not https, so they were not re-registered from here. Check the "
+			"site's host_name, then switch the store off and on again.",
+		)
+		return {"missing": list(missing), "registered": []}
+
+	result = register(client, site_url, topics=missing)
+	if result["failed"]:
+		_alert(
+			store,
+			f"Shopify refused {len(result['failed'])} webhook topic(s): "
+			f"{', '.join(entry['topic'] for entry in result['failed'])}. Orders, payments or refunds "
+			"on those topics will not arrive until this is put right. The Error Log has Shopify's reason.",
+		)
+	frappe.logger("shopify_integration").warning(
+		f"Webhook check for {store}: {len(missing)} topic(s) were missing; {result}"
+	)
+	return {
+		"missing": list(missing),
+		"registered": result["created"] + result["replaced"],
+		"failed": result["failed"],
+	}
+
+
+def _alert(store: str, message: str) -> None:
+	from frappe.utils import escape_html, nowdate
+
+	from shopify_integration.alerts import notify
+
+	# One a day at most: the check runs hourly, and the same fault should not ring 24 times.
+	notify(
+		store,
+		f"Shopify webhooks need attention on {store} ({nowdate()})",
+		f"<p>{escape_html(message)}</p>",
+		"Shopify Store",
+		store,
+	)

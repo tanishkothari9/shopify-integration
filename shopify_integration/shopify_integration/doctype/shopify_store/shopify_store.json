@@ -68,6 +68,9 @@
   "tax_collection_map",
   "section_tax_collections",
   "default_hsn_code",
+  "section_alerts",
+  "alert_recipients",
+  "alert_by_email",
   "section_status",
   "installed_on",
   "granted_scopes",
@@ -412,6 +415,25 @@
    "description": "India only. Six or eight digits. Given to items this app creates, which Shopify has no HSN for. Without it, india_compliance refuses to save the item and the whole catalogue import fails. An item that already has a code keeps it, always."
   },
   {
+   "fieldname": "section_alerts",
+   "fieldtype": "Section Break",
+   "label": "Alerts",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "alert_recipients",
+   "fieldtype": "Small Text",
+   "label": "Alert Recipients",
+   "description": "Users (login or email), one per line, who get an alert on the desk when an order, payment, shipment or refund could not be imported after every retry, when webhooks are missing, or when a shipment could not be sent to Shopify. Left empty, every System Manager is alerted. Alerts carry no customer details."
+  },
+  {
+   "fieldname": "alert_by_email",
+   "fieldtype": "Check",
+   "label": "Also Email Alerts",
+   "default": "0",
+   "description": "Off by default. When on, each alert is also emailed -- but never while this site's email queue is suspended."
+  },
+  {
    "fieldname": "section_status",
    "fieldtype": "Section Break",
    "label": "Status"
@@ -509,7 +531,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-09-16 00:00:00.000000",
+ "modified": "2026-12-22 19:00:00.000000",
  "modified_by": "Administrator",
  "module": "Shopify Integration",
  "name": "Shopify Store",

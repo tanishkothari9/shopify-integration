@@ -23,7 +23,15 @@ scheduler_events = {
 		"* * * * *": ["shopify_integration.sync.engine.drain_all_stores"],
 		# Re-poll bulk operations whose poll job was lost, so an import cannot stall at
 		# Running forever with its results never applied.
-		"*/5 * * * *": ["shopify_integration.api.bulk.poll_running_operations"],
+		"*/5 * * * *": [
+			"shopify_integration.api.bulk.poll_running_operations",
+			# Stock pushes that ran out of attempts on a temporary error, which otherwise
+			# showed a wrong count until 03:00.
+			"shopify_integration.sync.engine.retry_failed_stock",
+		],
+		# Every subscription still there, at this site's address. Hourly at :17, clear of the
+		# 01:30 photo sync and the 03:00 reconcile.
+		"17 * * * *": ["shopify_integration.api.webhooks.check_all_stores"],
 		# Re-run inbound handlers that failed and are due another attempt. The outbound queue
 		# has always retried; the inbound side never did, so a webhook that failed for any
 		# reason at all stayed failed until a person opened the log.

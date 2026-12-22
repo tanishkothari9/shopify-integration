@@ -27,7 +27,13 @@ from frappe.utils import cint, cstr
 
 from shopify_integration.api.client import ShopifyClient, load_query
 from shopify_integration.catalogue.echo import is_echo
+from shopify_integration.exceptions import PartialFailure
 from shopify_integration.sync.engine import enqueue_sync
+
+
+class UnlinkedShipment(frappe.ValidationError):
+	"""A Delivery Note for a Shopify order carries goods Shopify cannot be told about."""
+
 
 #: Fulfilment orders Shopify will still accept work against.
 OPEN_STATUSES = {"OPEN", "IN_PROGRESS", "SCHEDULED"}
@@ -108,29 +114,43 @@ def push_fulfillments(store: str, rows: list[dict]) -> None:
 	store_doc = frappe.get_cached_doc("Shopify Store", store)
 	client = ShopifyClient.for_store(store)
 
+	# Row by row: one note's fault -- an item with no Shopify link -- must not fail the other
+	# notes in the batch, which would otherwise never be sent either.
+	failures: dict[str, Exception] = {}
 	for row in rows:
-		name = row.get("ref_docname")
-		if not name or not frappe.db.exists("Delivery Note", name):
-			continue
+		try:
+			_push_one(client, store_doc, row.get("ref_docname"))
+			frappe.db.commit()
+		except Exception as exc:
+			failures[row["name"]] = exc
 
-		note = frappe.get_doc("Delivery Note", name)
-		if note.docstatus != 1:
-			# Cancelled between enqueue and drain. Dropping it is correct: cancelling a shipment
-			# is not a reason to tell Shopify the goods went out.
-			continue
+	frappe.db.commit()
+	if failures:
+		raise PartialFailure(failures)
 
-		_, order_gid = shopify_order_for(note)
-		if not order_gid:
-			continue
 
-		tracking = tracking_for(name)
-		existing = note.get("shopify_fulfillment_gid")
+def _push_one(client: ShopifyClient, store_doc, name: str | None) -> None:
+	store = store_doc.name
+	if not name or not frappe.db.exists("Delivery Note", name):
+		return
 
-		if existing:
-			if tracking:
-				_update_tracking(client, store_doc, existing, tracking)
-			continue
+	note = frappe.get_doc("Delivery Note", name)
+	if note.docstatus != 1:
+		# Cancelled between enqueue and drain. Dropping it is correct: cancelling a shipment
+		# is not a reason to tell Shopify the goods went out.
+		return
 
+	_, order_gid = shopify_order_for(note)
+	if not order_gid:
+		return
+
+	tracking = tracking_for(name)
+	existing = note.get("shopify_fulfillment_gid")
+
+	if existing:
+		if tracking:
+			_update_tracking(client, store_doc, existing, tracking)
+	else:
 		gid = _create_fulfilment(client, store_doc, name, order_gid, tracking)
 		if gid:
 			# Stamped onto the note so the link shows on the document, and so a Shipment raised
@@ -146,7 +166,65 @@ def push_fulfillments(store: str, rows: list[dict]) -> None:
 				update_modified=False,
 			)
 
-	frappe.db.commit()
+	# After what could be sent has gone: the goods that do have a link are marked shipped on
+	# Shopify either way, and the ones without are reported rather than skipped in silence.
+	unlinked = unlinked_goods(name, store_doc)
+	if unlinked:
+		_report_unlinked(store_doc, name, unlinked)
+
+
+def unlinked_goods(delivery_note: str, store_doc) -> list[str]:
+	"""Stock items on the note that have no Shopify link on this store.
+
+	The shipping charge, when the store books one as an item, and anything that is not a
+	stock item are not goods Shopify tracks, and are left out.
+	"""
+	shipping_item = cstr(store_doc.get("shipping_item"))
+	unlinked = []
+	for item_code in frappe.get_all(
+		"Delivery Note Item",
+		filters={"parent": delivery_note, "parenttype": "Delivery Note"},
+		pluck="item_code",
+		distinct=True,
+	):
+		if not item_code or item_code == shipping_item or item_code in unlinked:
+			continue
+		if not frappe.db.get_value("Item", item_code, "is_stock_item"):
+			continue
+		if not frappe.db.get_value(
+			"Shopify Item Link",
+			{"store": store_doc.name, "item_code": item_code, "variant_gid": ["is", "set"]},
+		):
+			unlinked.append(item_code)
+	return unlinked
+
+
+def _report_unlinked(store_doc, delivery_note: str, unlinked: list[str]) -> None:
+	from frappe.utils import escape_html
+
+	from shopify_integration.alerts import notify
+
+	items = ", ".join(unlinked)
+	message = (
+		f"Delivery Note {delivery_note} ships {items}, which "
+		+ ("has" if len(unlinked) == 1 else "have")
+		+ f" no Shopify link on {store_doc.name}, so Shopify was not told "
+		+ ("it" if len(unlinked) == 1 else "they")
+		+ " went out and the customer was not notified. Link the item to its Shopify variant, "
+		"then retry this queue row."
+	)
+	try:
+		notify(
+			store_doc.name,
+			f"Shopify: a shipment was not fully sent ({delivery_note})",
+			f"<p>{escape_html(message)}</p>",
+			"Delivery Note",
+			delivery_note,
+		)
+	except Exception:
+		# The alert must not become the failure that hides this one.
+		frappe.log_error(title=f"Shopify alert could not be made for {delivery_note}")
+	raise UnlinkedShipment(message)
 
 
 def tracking_for(delivery_note: str) -> dict | None:

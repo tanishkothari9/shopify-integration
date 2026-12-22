@@ -113,6 +113,10 @@ class ShopifyEventLog(Document):
 			# what the dashboard counts; the Retry button still works and starts it over.
 			values["next_attempt_at"] = None
 		self.db_set(values, update_modified=False)
+		if attempts >= self.MAX_ATTEMPTS:
+			from shopify_integration.alerts import event_gave_up
+
+			event_gave_up(self.name)
 
 	def mark_refused(self, reason: str):
 		"""An error a person must see, and that retrying can never fix.
@@ -129,6 +133,9 @@ class ShopifyEventLog(Document):
 				"next_attempt_at": None,
 			}
 		)
+		from shopify_integration.alerts import event_gave_up
+
+		event_gave_up(self.name)
 		frappe.db.commit()
 
 	def mark_error(self, traceback: str):

@@ -238,9 +238,44 @@ def push_inventory(store: str, rows: list[dict]) -> None:
 	if not targets:
 		return
 
+	targets = _never_raise_a_sold_piece(client, store_doc, targets)
+
 	for start in range(0, len(targets), BATCH_SIZE):
 		batch = targets[start : start + BATCH_SIZE]
 		_push_batch(client, store_doc, batch, allow_retry=True)
+
+
+def _never_raise_a_sold_piece(client: ShopifyClient, store_doc, targets: list[dict]) -> list[dict]:
+	"""Drop any push that would raise Shopify's count for an item in an unimported order.
+
+	Shopify lowered its count at checkout. Until that order's Sales Order exists, ERPNext's
+	figure still includes the sold piece, so any push that raises Shopify -- the drift
+	correction, the nightly check, a receipt of more stock -- puts it back on sale. Lowering
+	is always allowed, and only the items in such an order are held: anything else, and
+	everything once the order has imported, goes out as normal.
+
+	A held raise is not queued again. The order's import reserves the piece, which moves
+	ERPNext's figure and pushes the right number on its own.
+	"""
+	from shopify_integration.inbound.open_orders import items_awaiting_import
+
+	held = items_awaiting_import(store_doc.name, client)
+	at_risk = [target for target in targets if target["item_code"] in held]
+	if not at_risk:
+		return targets
+
+	current = _current_levels(client, at_risk)
+	kept = [target for target in targets if target["item_code"] not in held]
+	for target in at_risk:
+		shopify = current.get((target["inventory_item_gid"], target["location_gid"]))
+		if shopify is not None and cint(target["quantity"]) <= cint(shopify):
+			kept.append(target)
+			continue
+		frappe.logger("shopify_integration").info(
+			f"Not raising {target['item_code']} at {target['location_gid']} from {shopify} to "
+			f"{target['quantity']}: an order for it has not finished importing into ERPNext."
+		)
+	return kept
 
 
 def _resolve_targets(store_doc, rows: list[dict]) -> list[dict]:

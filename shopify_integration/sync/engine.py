@@ -669,6 +669,82 @@ def retry_failed_rows(store: str, *, only_store_disabled: bool = False) -> dict:
 	return {"retried": retried, "cleared": cleared, "superseded": superseded}
 
 
+#: How far back the automatic stock retry looks. Past a day the nightly check has been round.
+STOCK_RETRY_WINDOW_HOURS = 24
+
+#: Rows the automatic stock retry hands back per pass.
+STOCK_RETRY_LIMIT = 200
+
+
+def retry_failed_stock() -> int:
+	"""Every few minutes: give stock rows that failed on a temporary error another go.
+
+	A stock push that ran out of attempts -- Shopify down for ten minutes, a throttle that
+	outlasted the backoff -- used to sit Failed until the 03:00 check, showing a wrong count
+	for most of a day. Only rows that gave up after retrying are taken: those are the ones
+	that failed for a reason that passes. A row Shopify refused outright failed for a reason
+	of its own and stays where a person will see it.
+	"""
+	cutoff = now_datetime() - timedelta(hours=STOCK_RETRY_WINDOW_HOURS)
+	rows = frappe.get_all(
+		"Shopify Sync Queue",
+		filters={
+			"state": "Failed",
+			"operation": "inventory",
+			"modified": [">=", cutoff],
+			"last_error": ["like", "Giving up after%"],
+		},
+		fields=["name", "store", "dedupe_key"],
+		order_by="modified asc",
+		limit=STOCK_RETRY_LIMIT,
+	)
+
+	retried = 0
+	stores = set()
+	for row in rows:
+		if frappe.db.exists("Shopify Sync Queue", {"pending_dedupe_key": row.dedupe_key}):
+			_supersede(row.name, "Superseded on retry by a row already queued for the same work.")
+			continue
+		try:
+			frappe.db.set_value(
+				"Shopify Sync Queue",
+				row.name,
+				{
+					"state": "Pending",
+					"attempts": 0,
+					"next_attempt_at": now_datetime(),
+					"pending_dedupe_key": row.dedupe_key,
+				},
+				update_modified=True,
+			)
+		except Exception as exc:
+			if not _is_duplicate(exc):
+				raise
+			_supersede(row.name, "Superseded on retry by a row queued for the same work.")
+			continue
+		retried += 1
+		stores.add(row.store)
+
+	frappe.db.commit()
+	for store in stores:
+		schedule_drain(store)
+	return retried
+
+
+def stock_waiting(store: str) -> bool:
+	"""Whether a stock push for this store is due now. Asked between slow rows, so a sale is
+	never left waiting behind a bulk upload."""
+	return bool(
+		frappe.db.sql(
+			"""SELECT 1 FROM `tabShopify Sync Queue`
+			WHERE store = %(store)s AND state = 'Pending' AND operation = 'inventory'
+			  AND (next_attempt_at IS NULL OR next_attempt_at <= %(now)s)
+			LIMIT 1""",
+			{"store": store, "now": now_datetime()},
+		)
+	)
+
+
 def _supersede(name: str, reason: str) -> None:
 	"""Retire a row whose work a newer row already covers.
 

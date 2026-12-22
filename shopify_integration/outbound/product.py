@@ -46,7 +46,7 @@ from shopify_integration.outbound.media import enqueue_media
 from shopify_integration.shopify_integration.doctype.shopify_item_link.shopify_item_link import (
 	linked_stores,
 )
-from shopify_integration.sync.engine import enqueue_sync, out_of_time
+from shopify_integration.sync.engine import enqueue_sync, out_of_time, stock_waiting
 
 #: Variants per productVariantsBulkCreate call. Shopify caps a product at 100 variants, and
 #: smaller batches keep one rejected value from costing the whole product.
@@ -213,16 +213,17 @@ def push_products(store: str, rows: list[dict]) -> None:
 	waited through a backlog pushes what the item looks like now.
 
 	Stops starting rows once the drain's time is up and hands the rest back (see
-	`DRAIN_BUDGET_SECONDS`). Always does at least one, so a slow product cannot stall the
-	queue behind it.
+	`DRAIN_BUDGET_SECONDS`) -- and as soon as a stock push is waiting, so a sale is never
+	held up behind a bulk upload of a few hundred products. Always does at least one, so a
+	slow product cannot stall the queue behind it.
 	"""
 	client = ShopifyClient.for_store(store)
 
 	failures: dict[str, Exception] = {}
 
 	for index, row in enumerate(rows):
-		if index and out_of_time():
-			failures[row["name"]] = Deferred("the drain's time was up before this row started")
+		if index and (out_of_time() or stock_waiting(store)):
+			failures[row["name"]] = Deferred("handed back so the next drain can start with stock")
 			continue
 		try:
 			item_code = row.get("ref_docname")
@@ -943,6 +944,9 @@ def _fill_variant(client: ShopifyClient, product_gid: str, variant_gid: str, ite
 	variant: dict = {
 		"id": variant_gid,
 		"inventoryItem": {"sku": cstr(item.item_code)[:255], "tracked": bool(item.is_stock_item)},
+		# Stated rather than left to the shop's default: a variant that keeps selling at zero
+		# is an oversell on a one-piece colour.
+		"inventoryPolicy": "DENY",
 	}
 
 	price = _selling_price(item.item_code, store_doc)
@@ -1345,6 +1349,7 @@ def _create_variants(
 				"sku": cstr(child["item_code"])[:255],
 				"tracked": bool(frappe.db.get_value("Item", child["item_code"], "is_stock_item")),
 			},
+			"inventoryPolicy": "DENY",
 		}
 		price = _selling_price(child["item_code"], store_doc)
 		if price is not None:
