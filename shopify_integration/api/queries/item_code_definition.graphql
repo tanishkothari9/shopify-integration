@@ -1,0 +1,15 @@
+# Whether the store has the item-code metafield definition, and whether its values are
+# unique -- the capability that lets it be looked up as a custom id.
+query ItemCodeDefinition($namespace: String!) {
+  metafieldDefinitions(first: 50, ownerType: PRODUCT, namespace: $namespace) {
+    nodes {
+      id
+      key
+      capabilities {
+        uniqueValues {
+          enabled
+        }
+      }
+    }
+  }
+}

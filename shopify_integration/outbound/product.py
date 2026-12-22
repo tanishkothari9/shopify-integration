@@ -19,12 +19,22 @@ inbound writer did not mark its saves.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import frappe
 from frappe.utils import cstr
 
 from shopify_integration.api.client import ShopifyClient, load_query
 from shopify_integration.catalogue.echo import is_echo
-from shopify_integration.exceptions import PartialFailure
+from shopify_integration.catalogue.spelling import shopify_option_value, shopify_product_type
+from shopify_integration.exceptions import (
+	Deferred,
+	OnlinePublishFailed,
+	PartialFailure,
+	ShopifyThrottled,
+	ShopifyTransportError,
+	ShopifyUserError,
+)
 from shopify_integration.outbound.content import (
 	ContentError,
 	desired_metafields,
@@ -36,11 +46,17 @@ from shopify_integration.outbound.media import enqueue_media
 from shopify_integration.shopify_integration.doctype.shopify_item_link.shopify_item_link import (
 	linked_stores,
 )
-from shopify_integration.sync.engine import enqueue_sync
+from shopify_integration.sync.engine import enqueue_sync, out_of_time
 
 #: Variants per productVariantsBulkCreate call. Shopify caps a product at 100 variants, and
 #: smaller batches keep one rejected value from costing the whole product.
 VARIANT_BATCH = 25
+
+#: The metafield every product this app creates carries its ERPNext item code in. Its
+#: definition has unique values on, which is what lets `productByIdentifier` find a product
+#: by it -- the check that stops an interrupted create from making a second product.
+ITEM_CODE_NAMESPACE = "erpnext"
+ITEM_CODE_KEY = "item_code"
 
 
 def on_item_change(doc, method=None):
@@ -53,10 +69,11 @@ def on_item_change(doc, method=None):
 		# Written by an inbound handler. Pushing it back is the infinite loop.
 		return
 
-	if doc.get("has_variants") and not doc.get("publish_to_shopify"):
+	if doc.get("has_variants") and not doc.get("publish_to_shopify") and not _sent_by_erpnext(doc.name):
 		# A template is not sellable and has no Shopify variant of its own, so there is nothing
 		# to update. It does reach the queue when it is asked to be published, because that is
-		# the document carrying the options the whole product is built from.
+		# the document carrying the options the whole product is built from -- and when it is
+		# un-ticked after being published, because that is the product leaving the shop.
 		return
 
 	disabled_changed = bool(doc.get_doc_before_save()) and doc.has_value_changed("disabled")
@@ -135,6 +152,18 @@ def _stores_for(doc) -> list[str]:
 		if frappe.db.get_value("Shopify Store", store, "sync_items")
 	]
 
+	# A template's product is also found through its variants, which is the only way to find
+	# it when the template's own row was never written.
+	if doc.get("has_variants"):
+		for store in frappe.get_all(
+			"Shopify Item Link",
+			filters={"template_item": doc.name, "product_gid": ["is", "set"]},
+			pluck="store",
+			distinct=True,
+		):
+			if store not in stores and frappe.db.get_value("Shopify Store", store, "sync_items"):
+				stores.append(store)
+
 	# A new variant of a published range inherits the decision. Nobody ticks a box per size:
 	# the template already said this product belongs in the shop, and a size added to it is
 	# part of that product. Without this a new variant sits unlinked for ever -- the template
@@ -164,17 +193,37 @@ def _stores_for(doc) -> list[str]:
 	return stores
 
 
+def _sent_by_erpnext(template: str) -> bool:
+	"""Whether this app put the template on Shopify, through its own row or a variant's.
+
+	Not merely "is on Shopify": a range imported from Shopify was never ticked, and its
+	saves must keep costing nothing.
+	"""
+	published = {"product_gid": ["is", "set"], "origin": "ERPNext"}
+	return bool(
+		frappe.db.exists("Shopify Item Link", {"item_code": template, **published})
+		or frappe.db.exists("Shopify Item Link", {"template_item": template, **published})
+	)
+
+
 def push_products(store: str, rows: list[dict]) -> None:
 	"""Queue handler for the ``product`` operation.
 
 	Reads current state at drain time rather than trusting the queue payload, so a row that
 	waited through a backlog pushes what the item looks like now.
+
+	Stops starting rows once the drain's time is up and hands the rest back (see
+	`DRAIN_BUDGET_SECONDS`). Always does at least one, so a slow product cannot stall the
+	queue behind it.
 	"""
 	client = ShopifyClient.for_store(store)
 
 	failures: dict[str, Exception] = {}
 
-	for row in rows:
+	for index, row in enumerate(rows):
+		if index and out_of_time():
+			failures[row["name"]] = Deferred("the drain's time was up before this row started")
+			continue
 		try:
 			item_code = row.get("ref_docname")
 			if not item_code or not frappe.db.exists("Item", item_code):
@@ -219,9 +268,16 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# seconds later flipped it ACTIVE and published it. With no price, Shopify's status
 			# is left as it is; the save after it is priced takes it live.
 			store_doc = frappe.get_cached_doc("Shopify Store", store)
+
+			# Un-ticking Publish to Shopify takes the product off the shop as DRAFT: hidden from
+			# customers, never deleted, so ticking it again brings back the same product, with
+			# its links, photos and history. Only for products this app put there -- one
+			# imported from Shopify was never ticked, and its empty box is not a request.
 			payload = {"id": link.product_gid}
 			if _product_is_dead(subject, item):
 				payload["status"] = "ARCHIVED"
+			elif not item.get("publish_to_shopify") and _published_by_erpnext(store, link.product_gid):
+				payload["status"] = "DRAFT"
 			elif _product_is_priced(store_doc, link.product_gid):
 				payload["status"] = "ACTIVE"
 
@@ -230,8 +286,21 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# Item's own name and description stand in.
 			problems: list[str] = []
 			plan = None
+
+			# A creation that stopped part-way -- the job killed between Shopify making the
+			# product and the last variant being linked -- is finished here, not started again.
+			# A design that cannot be finished is reported, and the rest of the update still
+			# goes: taking a product off the shop must not wait on its colour spellings.
+			try:
+				_finish_creation(client, store_doc, item, link.product_gid)
+			except ContentError as exc:
+				problems.append(str(exc))
+
 			if store_doc.get("sync_website_content"):
 				payload.update(website_payload(store_doc, item, creating=False))
+				# The product type follows the Item Group, so moving an item to another group
+				# moves it on the storefront too -- the store's smart collections match on it.
+				payload["productType"] = shopify_product_type(item.item_group)[:255]
 				plan = _collection_plan(client, store_doc, item, link)
 				problems += plan["problems"]
 				if plan["join"]:
@@ -248,10 +317,15 @@ def push_products(store: str, rows: list[dict]) -> None:
 
 			client.execute(load_query("product_update"), {"product": payload}, cost_hint=10)
 
+			unpublished = False
 			if pending:
-				if was in ("DRAFT", "ARCHIVED"):
-					publish_to_online_store(client, store, link.product_gid)
-				_mark_publish_decided(store, link.product_gid)
+				# A product this app created and never got as far as publishing -- the job
+				# stopped first, or the publish was refused -- is published whatever its
+				# status: nobody else took it off. Decided only once the publish has worked.
+				if was in ("DRAFT", "ARCHIVED") or _published_by_erpnext(store, link.product_gid):
+					unpublished = not publish_to_online_store(client, store, link.product_gid)
+				if not unpublished:
+					_mark_publish_decided(store, link.product_gid)
 
 			if plan is not None:
 				# Recorded only after Shopify accepted the move, and only what the app put
@@ -270,6 +344,10 @@ def push_products(store: str, rows: list[dict]) -> None:
 
 			enqueue_media(store, item_code)
 
+			if unpublished:
+				raise OnlinePublishFailed(
+					"\n".join([_unpublished_message(item_code, store, link.product_gid), *problems])
+				)
 			if problems:
 				# Raised after the copy has gone, so one bad metafield does not cost the
 				# product its title. The row carries the reason in plain words.
@@ -465,49 +543,30 @@ def _create_product_unlocked(client: ShopifyClient, store: str, item_code: str) 
 			+ (" on any variant." if item.get("has_variants") else " on the Item.")
 		)
 
-	options = _options_from(children) if children else []
+	# Before anything is made: two colours that Shopify would spell the same way are refused
+	# here, naming both, rather than one of them disappearing or the product half-forming.
+	_assert_distinct_options(item_code, children)
 
-	payload = {
-		"title": cstr(item.item_name or item_code)[:255],
-		"descriptionHtml": cstr(item.description or ""),
-		"productType": cstr(item.item_group or "")[:255],
-		"vendor": cstr(item.get("brand") or "")[:255] or None,
-		"status": "ARCHIVED" if item.disabled else ("ACTIVE" if has_price else "DRAFT"),
-	}
-	if options:
-		payload["productOptions"] = options
-
-	payload.update(website_payload(store_doc, item, creating=True))
-
-	data = client.execute(load_query("product_create"), {"product": payload}, cost_hint=15)
-	product = (data.get("productCreate") or {}).get("product") or {}
-	if not product.get("id"):
+	status = "ARCHIVED" if item.disabled else ("ACTIVE" if has_price else "DRAFT")
+	product, created = _product_shell(client, store_doc, item, children, status)
+	if not product:
 		return None
+	product_gid = product["id"]
 
-	if item.get("has_variants"):
-		# Before the variants, not after them. Everything below this line takes seconds and
-		# makes API calls, and Shopify has already announced the product to us.
-		link_template(store, item_code, product["id"])
-
+	# From here on every step can be done twice. What is already on Shopify is linked and
+	# only what is missing is made, so a creation stopped part-way is finished by the next
+	# run -- through this function or the update path -- rather than started over.
 	if children:
-		_create_variants(client, product["id"], children, store_doc, first=True)
+		_complete_template(client, store_doc, item_code, product_gid, children, created=created)
 	else:
-		variants = (product.get("variants") or {}).get("nodes") or []
-		if variants:
-			_fill_variant(client, product["id"], variants[0]["id"], item, store_doc)
+		_complete_plain(client, store_doc, item, product, created=created)
 
-	# Re-read: SKUs, prices and inventory items only exist after the second call, and a link
-	# without the inventory item id cannot push stock.
-	product = _reread(client, product["id"]) or product
-
-	if cstr(payload.get("status")) == "ACTIVE":
-		publish_to_online_store(client, store, product["id"])
-	_publish_pending[product["id"]] = cstr(payload.get("status")) == "ACTIVE"
-
-	if children:
-		_link_variants(store, item_code, product, children)
-	else:
-		_link(store, item_code, product)
+	# The publish decision is recorded only once the publish has worked. Recorded first, a
+	# refused or throttled publish -- or a job stopped in between -- left the product ACTIVE,
+	# off the Online Store, and marked as settled, so nothing ever tried again.
+	unpublished = status == "ACTIVE" and not publish_to_online_store(client, store, product_gid)
+	if status == "ACTIVE" and not unpublished:
+		_mark_publish_decided(store, product_gid)
 
 	# Now that it is linked, put it in the collection whose tax override matches what ERPNext
 	# will book for it. A no-op on any store that has not filled the map in.
@@ -535,10 +594,349 @@ def _create_product_unlocked(client: ShopifyClient, store: str, item_code: str) 
 	enqueue_media(store, item_code)
 
 	frappe.logger("shopify_integration").info(
-		f"Published {item_code} to {store} as {product['id']}"
+		f"Published {item_code} to {store} as {product_gid}"
 		+ (f" with {len(children)} variants" if children else "")
 	)
-	return product["id"]
+	if unpublished:
+		# After everything else, so the product, its links and its follow-up rows all stand.
+		# Retryable: the retry takes the update path, which publishes it.
+		raise OnlinePublishFailed(_unpublished_message(item_code, store, product_gid))
+	return product_gid
+
+
+def _unpublished_message(item_code: str, store: str, product_gid: str) -> str:
+	return (
+		f"{item_code} is on {store} as {product_gid}, but could not be put on the Online Store, "
+		"so customers cannot see it yet. It is tried again automatically. If this keeps "
+		"failing, check that the app has the read_publications and write_publications access "
+		"and that the shop has an Online Store; the worker log has Shopify's reason."
+	)
+
+
+def _product_shell(
+	client: ShopifyClient, store_doc, item, children: list[dict], status: str
+) -> tuple[dict | None, bool]:
+	"""The Shopify product for this item -- found if it already exists, made if not -- with
+	its link written and committed the moment its id is known. Returns (product, created).
+
+	Three things stop a second product. The item code is looked up first, so a product made
+	by a run that was cut off is found. `productCreate` is tried once, never retried by the
+	client: Shopify may have made the product before the answer was lost, and only the
+	lookup can tell. And the link is committed straight away, so the next run takes the
+	update path, which finishes whatever is missing.
+	"""
+	store = store_doc.name
+	code = item.name
+	identified = _item_code_identifier(client, store)
+
+	if identified:
+		found = _product_by_item_code(client, code)
+		if found:
+			frappe.logger("shopify_integration").info(
+				f"{code} is already {found} on {store}; finishing it instead of creating another."
+			)
+			_record_shell(store, item, found)
+			return {"id": found}, False
+
+	payload = {
+		"title": cstr(item.item_name or code)[:255],
+		"descriptionHtml": cstr(item.description or ""),
+		"productType": shopify_product_type(item.item_group)[:255],
+		"vendor": cstr(item.get("brand") or "")[:255] or None,
+		"status": status,
+	}
+	options = _options_from(children) if children else []
+	if options:
+		payload["productOptions"] = options
+	payload.update(website_payload(store_doc, item, creating=True))
+	if identified:
+		payload["metafields"] = [
+			{
+				"namespace": ITEM_CODE_NAMESPACE,
+				"key": ITEM_CODE_KEY,
+				"type": "single_line_text_field",
+				"value": code,
+			}
+		]
+
+	try:
+		with _single_attempt(client):
+			data = client.execute(load_query("product_create"), {"product": payload}, cost_hint=15)
+	except (ShopifyTransportError, ShopifyThrottled, ShopifyUserError):
+		# The answer is lost or refused, and either way Shopify may hold the product. A
+		# userError is included because a unique item code already taken is how Shopify
+		# itself refuses the duplicate.
+		found = _product_by_item_code(client, code) if identified else None
+		if not found:
+			raise
+		_record_shell(store, item, found)
+		return {"id": found}, False
+
+	product = (data.get("productCreate") or {}).get("product") or {}
+	if not product.get("id"):
+		return None, False
+	_record_shell(store, item, product["id"])
+	return product, True
+
+
+@contextmanager
+def _single_attempt(client):
+	"""Run one call without the client's retry, for a call that must not happen twice."""
+	previous = getattr(client, "max_attempts", None)
+	if previous is not None:
+		client.max_attempts = 1
+	try:
+		yield
+	finally:
+		if previous is not None:
+			client.max_attempts = previous
+
+
+def _record_shell(store: str, item, product_gid: str) -> None:
+	"""Link the item to its product before anything else is sent, and commit it."""
+	if item.get("has_variants"):
+		link_template(store, item.name, product_gid)
+	else:
+		_link_plain_product(store, item.name, product_gid)
+
+
+def _link_plain_product(store: str, item_code: str, product_gid: str) -> None:
+	"""A plain item's link, product only, committed at once -- like `link_template`.
+
+	The variant, SKU and inventory item are filled in by `_link` when they exist. Until then
+	this row is what tells every later run that the product is already made.
+	"""
+	existing = frappe.db.get_value("Shopify Item Link", {"store": store, "item_code": item_code}, "name")
+	if existing:
+		frappe.db.set_value(
+			"Shopify Item Link",
+			existing,
+			{"product_gid": product_gid, "origin": "ERPNext"},
+			update_modified=False,
+		)
+	else:
+		link = frappe.new_doc("Shopify Item Link")
+		link.store = store
+		link.item_code = item_code
+		link.product_gid = product_gid
+		link.is_template = 0
+		link.is_variant = 0
+		link.origin = "ERPNext"
+		link.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+
+def _published_by_erpnext(store: str, product_gid: str) -> bool:
+	"""Whether this app made the product, as opposed to importing it from Shopify."""
+	return bool(
+		product_gid
+		and frappe.db.exists(
+			"Shopify Item Link", {"store": store, "product_gid": product_gid, "origin": "ERPNext"}
+		)
+	)
+
+
+def _finish_creation(client: ShopifyClient, store_doc, item, product_gid: str) -> None:
+	"""Make and link whatever a product the app created still lacks. Usually nothing.
+
+	Costs no call when nothing is missing, which is every product whose creation ran to the
+	end. A template is short of the sellable variants nobody has linked to it; a plain item
+	is short of its SKU.
+
+	Never for a product imported from Shopify: its variants and SKUs are the merchant's, and
+	"missing" there only means they were never ERPNext's to send.
+	"""
+	if not _published_by_erpnext(store_doc.name, product_gid):
+		return
+
+	if item.get("has_variants"):
+		children, _, _ = _sellable_variants(_variants_of(item.name), store_doc)
+		if children:
+			_complete_template(client, store_doc, item.name, product_gid, children, created=False)
+		return
+
+	# The SKU, not the variant id: the echo of products/create can write the variant id onto
+	# the link before the SKU has been sent.
+	sku = frappe.db.get_value("Shopify Item Link", {"store": store_doc.name, "item_code": item.name}, "sku")
+	if not sku:
+		_complete_plain(client, store_doc, item, {"id": product_gid}, created=False)
+
+
+def _complete_plain(client: ShopifyClient, store_doc, item, product: dict, created: bool) -> None:
+	"""Give a plain item's product its SKU, price and tracking, then link the variant."""
+	product_gid = product["id"]
+	current = None
+	if created:
+		variants = (product.get("variants") or {}).get("nodes") or []
+	else:
+		current = _reread(client, product_gid)
+		if not current:
+			return
+		variants = current.get("variants") or []
+	if not variants:
+		return
+
+	if created or not cstr(variants[0].get("sku")):
+		_fill_variant(client, product_gid, variants[0]["id"], item, store_doc)
+		# Re-read: SKUs, prices and inventory items only exist after the fill, and a link
+		# without the inventory item id cannot push stock.
+		current = _reread(client, product_gid)
+
+	if current:
+		_link(store_doc.name, item.name, current)
+
+
+def _complete_template(
+	client: ShopifyClient, store_doc, template: str, product_gid: str, children: list[dict], created: bool
+) -> None:
+	"""Create the variants a template's product is missing, and link every one of them.
+
+	Matched by SKU against what is already on Shopify, so a variant made by a run that was
+	cut off before linking is linked now rather than made twice.
+	"""
+	store = store_doc.name
+	linked = set(
+		frappe.get_all(
+			"Shopify Item Link",
+			filters={"store": store, "product_gid": product_gid, "is_template": 0},
+			pluck="item_code",
+		)
+	)
+	missing = [child for child in children if child["item_code"] not in linked]
+	if not missing:
+		return
+
+	if created:
+		on_shopify: set[str] = set()
+		first = True
+	else:
+		current = _reread(client, product_gid)
+		if not current:
+			return
+		variants = current.get("variants") or []
+		on_shopify = {cstr(v.get("sku")) for v in variants if v.get("sku")}
+		# Only the placeholder productCreate leaves is there, so this is still the first call.
+		first = not on_shopify and len(variants) <= 1
+
+	to_create = [child for child in missing if child["item_code"] not in on_shopify]
+	if to_create:
+		_assert_distinct_options(template, children)
+		_create_variants(client, product_gid, to_create, store_doc, first=first)
+
+	product = _reread(client, product_gid)
+	if product:
+		_link_variants(store, template, product, missing)
+
+
+def _assert_distinct_options(owner: str, children: list[dict]) -> None:
+	"""Refuse a design whose variants would collide once their colours are spelt for Shopify.
+
+	"Bottel Green" and "Bottle Green" are both "Bottle Green" on the storefront. Two variants
+	of one design that differ only by those would be one option combination twice, which
+	Shopify refuses -- and dropping one of them quietly would lose a colour the shop sells.
+	"""
+	seen: dict[tuple, dict] = {}
+	clashes = []
+	for child in children:
+		key = tuple(
+			sorted(
+				(cstr(row.attribute).strip(), shopify_option_value(row.attribute, row.attribute_value).casefold())
+				for row in child["values"]
+			)
+		)
+		if not key:
+			# No options at all is not a clash; `_variants_of` never sends such a variant.
+			continue
+		if key in seen:
+			clashes.append((seen[key], child))
+		else:
+			seen[key] = child
+
+	if not clashes:
+		return
+
+	def describe(child: dict) -> str:
+		return ", ".join(f"{row.attribute} {cstr(row.attribute_value).strip()!r}" for row in child["values"])
+
+	lines = [
+		f"{first['item_code']} ({describe(first)}) and {second['item_code']} ({describe(second)}) "
+		f"would both be {' / '.join(shopify_option_value(r.attribute, r.attribute_value) for r in second['values'])} "
+		"on Shopify"
+		for first, second in clashes
+	]
+	raise ContentError(
+		f"{owner} was not sent to Shopify: "
+		+ "; ".join(lines)
+		+ ". A product can hold each option combination only once. Correct the colour on one of "
+		"the items in ERPNext, or disable one of them."
+	)
+
+
+def _item_code_identifier(client: ShopifyClient, store: str) -> bool:
+	"""Whether products on this store can be looked up by item code, set up the first time.
+
+	The answer is remembered for a day when yes, and for ten minutes when no -- so a store
+	that refuses the definition is not asked again for every product, and is asked again
+	soon enough once it is fixed.
+	"""
+	cache_key = f"shopify_item_code_identifier:{store}"
+	remembered = frappe.cache().get_value(cache_key, expires=True)
+	if remembered is not None:
+		return remembered == "yes"
+
+	ready = _ensure_item_code_definition(client, store)
+	frappe.cache().set_value(cache_key, "yes" if ready else "no", expires_in_sec=86400 if ready else 600)
+	return ready
+
+
+def _ensure_item_code_definition(client: ShopifyClient, store: str) -> bool:
+	def unique_values() -> bool | None:
+		"""True or False for the definition's unique-values switch; None if there is none."""
+		data = client.execute(
+			load_query("item_code_definition"), {"namespace": ITEM_CODE_NAMESPACE}, cost_hint=5
+		)
+		for node in (data.get("metafieldDefinitions") or {}).get("nodes") or []:
+			if cstr(node.get("key")) == ITEM_CODE_KEY:
+				return bool(((node.get("capabilities") or {}).get("uniqueValues") or {}).get("enabled"))
+		return None
+
+	state = unique_values()
+	if state is None:
+		definition = {
+			"name": "ERPNext item code",
+			"namespace": ITEM_CODE_NAMESPACE,
+			"key": ITEM_CODE_KEY,
+			"description": "Written by the ERPNext app. Finds the product again if publishing is interrupted.",
+			"type": "single_line_text_field",
+			"ownerType": "PRODUCT",
+			"capabilities": {"uniqueValues": {"enabled": True}},
+		}
+		try:
+			client.execute(load_query("metafield_definition_create"), {"definition": definition}, cost_hint=10)
+		except ShopifyUserError as exc:
+			# Most often a second worker made it a moment ago; the re-read below says.
+			frappe.logger("shopify_integration").info(f"Item-code definition on {store}: {exc}")
+		state = unique_values()
+
+	if state:
+		return True
+
+	frappe.log_error(
+		title=f"Shopify duplicate check unavailable on {store}",
+		message=(
+			f"{ITEM_CODE_NAMESPACE}.{ITEM_CODE_KEY} is "
+			+ ("missing" if state is None else "there, but without unique values")
+			+ " on this store, so products are created without the item-code check that finds "
+			"one whose creation was interrupted. Every other protection still applies."
+		),
+	)
+	return False
+
+
+def _product_by_item_code(client: ShopifyClient, item_code: str) -> str | None:
+	identifier = {"customId": {"namespace": ITEM_CODE_NAMESPACE, "key": ITEM_CODE_KEY, "value": item_code}}
+	data = client.execute(load_query("product_by_item_code"), {"identifier": identifier}, cost_hint=2)
+	return cstr((data.get("productByIdentifier") or {}).get("id")) or None
 
 
 def _fill_variant(client: ShopifyClient, product_gid: str, variant_gid: str, item, store_doc) -> None:
@@ -613,10 +1011,6 @@ def _reread(client: ShopifyClient, product_gid: str) -> dict | None:
 
 	product["variants"] = [edge["node"] for edge in ((product.get("variants") or {}).get("edges") or [])]
 	return product
-
-
-#: Products published during this job, so the links created a moment later can record it.
-_publish_pending: dict[str, bool] = {}
 
 
 def product_link_for(store: str, item_code: str) -> frappe._dict | None:
@@ -835,7 +1229,9 @@ def link_template(store: str, template_item: str, product_gid: str) -> str:
 		frappe.db.set_value(
 			"Shopify Item Link",
 			existing,
-			{"product_gid": product_gid, "is_template": 1, "is_variant": 0},
+			# Origin too: this app made the product, whoever wrote the row first. Without it an
+			# un-ticked design whose row came from an import would never be taken down.
+			{"product_gid": product_gid, "is_template": 1, "is_variant": 0, "origin": "ERPNext"},
 			update_modified=False,
 		)
 		name = existing
@@ -869,8 +1265,6 @@ def _link(store: str, item_code: str, product: dict) -> None:
 		is_variant=False,
 		origin="ERPNext",
 	)
-	if _publish_pending.pop(cstr(product.get("id")), False):
-		_mark_publish_decided(store, cstr(product.get("id")))
 
 
 # --------------------------------------------------------------------------------------
@@ -918,11 +1312,12 @@ def _options_from(children: list[dict]) -> list[dict]:
 	for child in children:
 		for row in child["values"]:
 			name = cstr(row.attribute).strip()
-			value = cstr(row.attribute_value).strip()
+			# Spelt as the storefront spells it; ERPNext's own value is left alone.
+			value = shopify_option_value(name, row.attribute_value)
 			if not name or not value:
 				continue
 			values = seen.setdefault(name, [])
-			if value not in values:
+			if value.casefold() not in {existing.casefold() for existing in values}:
 				values.append(value)
 
 	return [
@@ -939,7 +1334,10 @@ def _create_variants(
 	for child in children:
 		variant: dict = {
 			"optionValues": [
-				{"optionName": cstr(row.attribute).strip(), "name": cstr(row.attribute_value).strip()}
+				{
+					"optionName": cstr(row.attribute).strip(),
+					"name": shopify_option_value(row.attribute, row.attribute_value),
+				}
 				for row in child["values"]
 				if cstr(row.attribute).strip() and cstr(row.attribute_value).strip()
 			],
@@ -999,9 +1397,6 @@ def _link_variants(store: str, template: str, product: dict, children: list[dict
 			origin="ERPNext",
 		)
 
-	if _publish_pending.pop(cstr(product.get("id")), False):
-		_mark_publish_decided(store, cstr(product.get("id")))
-
 
 def _attach_to_published_template(client: ShopifyClient, store: str, item_code: str) -> bool:
 	"""Add a newly created ERPNext variant to a product that is already on Shopify.
@@ -1028,9 +1423,23 @@ def _attach_to_published_template(client: ShopifyClient, store: str, item_code: 
 	if not parent:
 		return False
 
-	child = next((c for c in _variants_of(template) if c["item_code"] == item_code), None)
+	siblings = _variants_of(template)
+	child = next((c for c in siblings if c["item_code"] == item_code), None)
 	if not child:
 		return False
+
+	# Against the sizes and colours already on the product: a new "Bottle Green" beside an
+	# existing "Bottel Green" is the same option twice once it reaches Shopify.
+	on_product = set(
+		frappe.get_all(
+			"Shopify Item Link",
+			filters={"store": store, "product_gid": parent, "is_template": 0},
+			pluck="item_code",
+		)
+	)
+	_assert_distinct_options(
+		template, [c for c in siblings if c["item_code"] in on_product or c["item_code"] == item_code]
+	)
 
 	store_doc = frappe.get_cached_doc("Shopify Store", store)
 	_create_variants(client, parent, [child], store_doc, first=False)

@@ -18,6 +18,12 @@ from frappe import _
 from frappe.utils import cstr, flt
 
 from shopify_integration.catalogue.echo import inbound_write, mark
+from shopify_integration.catalogue.spelling import (
+	erpnext_attribute_value,
+	same_option_value,
+	shopify_option_value,
+	shopify_product_type,
+)
 
 #: Shopify caps a product at three options. ERPNext items with more attributes cannot
 #: round-trip, so we refuse rather than silently dropping the fourth (spec §8.7).
@@ -227,7 +233,14 @@ def real_options(product: dict) -> list[dict]:
 
 
 def _write_simple_product(store: str, product: dict, variant: dict) -> dict:
-	item_code = resolve_item_code(store, product, variant)
+	# The link first: a product this app is still creating is linked the moment Shopify makes
+	# it, but its SKU is sent a call later, and an echo arriving in between carries none --
+	# which resolve_item_code would turn into a new SHOPIFY-... item.
+	product_gid = cstr(product.get("id"))
+	linked = product_gid and frappe.db.get_value(
+		"Shopify Item Link", {"store": store, "product_gid": product_gid, "is_template": 0}, "item_code"
+	)
+	item_code = linked or resolve_item_code(store, product, variant)
 	item = _upsert_item(item_code, product, variant, item_group=item_group_for(product), store=store)
 	link = upsert_link(store, item_code=item.name, product=product, variant=variant, is_variant=False)
 	return {"item": item.name, "links": [link], "template": None}
@@ -461,11 +474,12 @@ def _same_attributes(item, wanted: list[tuple[str, str]]) -> bool:
 
 	Compared case- and space-insensitively on both sides, because "Golden" and "golden " are
 	the same option to a merchant and rewriting the row for that difference is what ERPNext
-	refuses.
+	refuses. And as the storefront spells them: Shopify holds "Maroon" for the MAHEROON this
+	app sent, and that is not a change.
 	"""
 
 	def normalise(pairs):
-		return sorted((a.strip().casefold(), v.strip().casefold()) for a, v in pairs)
+		return sorted((a.strip().casefold(), shopify_option_value(a, v).casefold()) for a, v in pairs)
 
 	current = [(row.attribute, row.attribute_value) for row in item.get("attributes") or []]
 	return normalise(current) == normalise(wanted)
@@ -515,7 +529,7 @@ def _apply_variant_attributes(item, variant: dict, existing) -> str | None:
 
 	item.set("attributes", [])
 	for attribute, value in wanted:
-		ensure_attribute_value(attribute, value)
+		value = ensure_attribute_value(attribute, value)
 		item.append("attributes", {"attribute": attribute, "attribute_value": value})
 	return None
 
@@ -720,7 +734,24 @@ def item_group_for(product: dict) -> str:
 	product_type = cstr(product.get("productType")).strip()
 	if not product_type:
 		return default_item_group()
-	return ensure_item_group(product_type)
+	return group_for_product_type(product_type) or ensure_item_group(product_type)
+
+
+def group_for_product_type(product_type: str) -> str | None:
+	"""The ERPNext Item Group a Shopify product type stands for, if there is one.
+
+	Shopify holds the type as this app spells it -- "Palazzo Set" for PLAZO SET -- and echoes
+	it back with every product. Taken at its word, that made a new Item Group for every
+	published product. The group whose storefront spelling matches is the one it means.
+	"""
+	exact = frappe.db.exists("Item Group", product_type)
+	if exact:
+		return exact if isinstance(exact, str) else product_type
+	wanted = product_type.casefold()
+	for name in frappe.get_all("Item Group", filters={"is_group": 0}, pluck="name", order_by="name"):
+		if shopify_product_type(name).casefold() == wanted:
+			return name
+	return None
 
 
 def root_item_group() -> str:
@@ -853,26 +884,32 @@ def ensure_item_attribute(option: dict) -> str:
 	return attribute.name
 
 
-def ensure_attribute_value(attribute_name: str, value: str) -> None:
+def ensure_attribute_value(attribute_name: str, value: str) -> str:
 	"""Add a value to an existing attribute if Shopify has introduced a new one.
 
 	Merchants add options after the initial import; without this the variant save fails with
 	an unhelpful "not a valid attribute value".
+
+	Returns the ERPNext value to use, which is not always the one given: "Maroon" from
+	Shopify is the MAHEROON ERPNext already has, and adding it would be a second colour.
 	"""
 	if not frappe.db.exists("Item Attribute", attribute_name):
 		ensure_item_attribute({"name": attribute_name, "values": [value]})
-		return
+		return cstr(value).strip()
 
 	attribute = frappe.get_doc("Item Attribute", attribute_name)
-	if any(row.attribute_value == value for row in (attribute.item_attribute_values or [])):
-		return
+	existing = [row.attribute_value for row in (attribute.item_attribute_values or [])]
+	known = erpnext_attribute_value(attribute_name, value, existing)
+	if known:
+		return known
 
 	if not _append_values(attribute, [value]):
-		return
+		return cstr(value).strip()
 
 	_assert_abbreviations_unique(attribute)
 	mark(attribute)
 	attribute.save(ignore_permissions=True)
+	return cstr(value).strip()
 
 
 def _append_values(attribute, values: list[str]) -> int:
@@ -891,9 +928,13 @@ def _append_values(attribute, values: list[str]) -> int:
 	taken = {cstr(row.abbr).upper() for row in rows}
 
 	added = 0
+	name = attribute.attribute_name or attribute.name
 	for value in values:
 		value = cstr(value).strip()
 		if not value or value in present:
+			continue
+		if any(same_option_value(name, known, value) for known in present):
+			# Shopify's spelling of a value ERPNext already has, not a new one.
 			continue
 		abbr = _unique_abbr(value, taken)
 		taken.add(abbr)

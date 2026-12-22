@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from contextlib import contextmanager
 from datetime import timedelta
 
@@ -24,10 +25,18 @@ import frappe
 from frappe.utils import cstr, get_site_path, now_datetime
 from frappe.utils.file_lock import LockTimeoutError
 
-from shopify_integration.exceptions import PartialFailure
+from shopify_integration.exceptions import Deferred, PartialFailure
 
 #: Rows claimed per drain pass. Bounded so one store's backlog cannot monopolise a worker.
 DEFAULT_BATCH_SIZE = 50
+
+#: How long one drain job may keep *starting* work. The job runs on the "short" queue, whose
+#: workers kill a job at 300 seconds -- and a kill in the middle of creating a product used
+#: to leave a Shopify product with no link, which the retry then created a second time. A
+#: handler checks this between rows and hands back the ones it has not started, so the job
+#: ends well inside the limit and the next drain carries on where this one stopped. Set far
+#: enough below 300 that the row already under way when it passes can still finish.
+DRAIN_BUDGET_SECONDS = 120
 
 #: After this many attempts a row is parked as Failed with its error preserved. Parking
 #: matters as much as retrying: a poison row must never block the rows behind it.
@@ -377,12 +386,28 @@ def _lock_name(store: str) -> str:
 	return "shopify_drain_" + re.sub(r"[^A-Za-z0-9_-]+", "_", store)
 
 
+def out_of_time() -> bool:
+	"""Whether the drain running now has used its budget. False outside a drain."""
+	deadline = getattr(frappe.local, "shopify_drain_deadline", None)
+	return deadline is not None and time.monotonic() >= deadline
+
+
 def _drain_locked(store: str, batch_size: int) -> dict:
+	frappe.local.shopify_drain_deadline = time.monotonic() + DRAIN_BUDGET_SECONDS
+	try:
+		return _drain_claimed(store, batch_size)
+	finally:
+		frappe.local.shopify_drain_deadline = None
+
+
+def _drain_claimed(store: str, batch_size: int) -> dict:
 	claimed = claim_rows(store, batch_size)
 	if not claimed:
 		return {"claimed": 0, "done": 0, "failed": 0, "requeued": 0}
 
-	result = {"claimed": len(claimed), "done": 0, "failed": 0, "requeued": 0}
+	# `superseded` too: `_handle_error` returns it, and a missing key raised KeyError from the
+	# middle of the bookkeeping -- before the commit, so every row's outcome was lost with it.
+	result = {"claimed": len(claimed), "done": 0, "failed": 0, "requeued": 0, "superseded": 0}
 
 	by_operation: dict[str, list[dict]] = {}
 	for row in claimed:
@@ -682,6 +707,9 @@ def _handle_error(row: dict, exc: Exception) -> str:
 	This is where the error taxonomy earns its keep: a userError retried five times is five
 	guaranteed failures and a five-times-longer wait before a human sees the real problem.
 	"""
+	if isinstance(exc, Deferred):
+		return _defer(row)
+
 	retryable = getattr(exc, "retryable", False) or _is_contention(exc)
 	message = f"{type(exc).__name__}: {exc}"
 
@@ -716,6 +744,25 @@ def _handle_error(row: dict, exc: Exception) -> str:
 			"attempts": attempts,
 			"next_attempt_at": now_datetime() + timedelta(seconds=backoff_seconds(attempts)),
 			"last_error": message,
+		},
+		update_modified=True,
+	)
+	return "requeued"
+
+
+def _defer(row: dict) -> str:
+	"""Hand an unstarted row back for the next drain: no attempt counted, no wait."""
+	if _key_taken_by_another(row):
+		_supersede(row["name"], "Superseded by a newer queued row")
+		return "superseded"
+
+	frappe.db.set_value(
+		"Shopify Sync Queue",
+		row["name"],
+		{
+			"state": "Pending",
+			"pending_dedupe_key": row["dedupe_key"],
+			"next_attempt_at": now_datetime(),
 		},
 		update_modified=True,
 	)

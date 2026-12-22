@@ -1,0 +1,11 @@
+# The product this app made for an ERPNext item, found by the item code it carries.
+#
+# Every product the app creates holds its ERPNext item code in a metafield whose definition
+# has unique values switched on, which is what makes it usable as a custom id. Asked before
+# every create: a product whose creation was interrupted -- the job killed, or Shopify's
+# answer lost on the network -- is found and finished rather than made a second time.
+query ProductByItemCode($identifier: ProductIdentifierInput!) {
+  productByIdentifier(identifier: $identifier) {
+    id
+  }
+}

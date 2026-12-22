@@ -85,6 +85,17 @@ class ShopifyConfigurationError(ShopifyError):
 	retryable = False
 
 
+class OnlinePublishFailed(ShopifyError):
+	"""A product exists on Shopify but could not be put on the Online Store.
+
+	Retryable: the next attempt takes the update path, which publishes a product whose
+	publish decision is still open. Usually a throttle or a moment's outage; when it is a
+	missing scope, the attempts run out and the row says so in plain words.
+	"""
+
+	retryable = True
+
+
 class WebhookVerificationError(ShopifyError):
 	"""HMAC did not verify, or the shop domain is unknown. Never process the payload."""
 
@@ -103,3 +114,12 @@ class PartialFailure(Exception):
 	def __init__(self, failures: dict[str, Exception]):
 		self.failures = failures
 		super().__init__(f"{len(failures)} of the claimed rows failed")
+
+
+class Deferred(Exception):
+	"""A claimed row the handler did not start, because the drain's time was up.
+
+	Not a failure. Reported through PartialFailure like one so the engine knows which rows
+	they are, and handed back to Pending with no attempt counted and no backoff: the next
+	drain picks it straight up.
+	"""

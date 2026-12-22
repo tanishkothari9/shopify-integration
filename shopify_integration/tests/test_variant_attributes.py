@@ -137,7 +137,11 @@ class TestWhatGetsWritten(FrappeTestCase):
 def patch_ensure():
 	from unittest.mock import patch
 
-	return patch("shopify_integration.catalogue.mapping.ensure_attribute_value", return_value=None)
+	# It returns the ERPNext value to use, which for a value it has never seen is the value.
+	return patch(
+		"shopify_integration.catalogue.mapping.ensure_attribute_value",
+		side_effect=lambda attribute, value: value,
+	)
 
 
 class TestStockHistoryIsRealityChecked(FrappeTestCase):

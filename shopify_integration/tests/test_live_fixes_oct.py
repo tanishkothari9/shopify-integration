@@ -46,7 +46,17 @@ class _CreateClient:
 			},
 			"productVariantsBulkUpdate": {"productVariants": [variant], "userErrors": []},
 			"product": {"id": self.product, "status": "DRAFT", "variants": {"edges": [{"node": variant}]}},
-			"publications": {"nodes": []},
+			# A shop with an Online Store: a publish that cannot happen is now an error, and
+			# these tests are about what reaches the product, not the channel.
+			"publications": {
+				"nodes": [
+					{
+						"id": "gid://shopify/Publication/1",
+						"catalog": {"title": "Online Store", "apps": {"nodes": [{"handle": "online_store"}]}},
+					}
+				]
+			},
+			"publishablePublish": {"publishable": {}, "userErrors": []},
 		}
 
 

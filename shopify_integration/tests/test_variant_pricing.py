@@ -126,6 +126,9 @@ class TestTheStatusThatReachesShopify(FrappeTestCase):
 			# and `frappe.get_doc` is patched above, which makes any real document write
 			# (including `frappe.new_doc`) impossible inside this block.
 			patch.object(product_module, "link_template"),
+			patch.object(product_module, "_link_plain_product"),
+			# The item-code lookup is its own concern (test_bulk_sending); this one is about status.
+			patch.object(product_module, "_item_code_identifier", return_value=False),
 			patch.object(product_module, "publish_to_online_store") as published,
 		):
 			product_module._create_product(_Client(), "Test Store A", "TPL")
