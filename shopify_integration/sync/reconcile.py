@@ -93,6 +93,12 @@ def reconcile_store(store: str) -> dict:
 	frappe.db.commit()
 	result["collections"] = reconcile_collections(store_doc)
 	frappe.db.commit()
+	# And the manual website collections: anything taken out of one by hand, or a group's
+	# default that never reached a product, is put right through the queue.
+	from shopify_integration.outbound.website_collections import reconcile_website_collections
+
+	result["website_collections"] = reconcile_website_collections(store_doc)
+	frappe.db.commit()
 
 	frappe.db.set_value(
 		"Shopify Store",

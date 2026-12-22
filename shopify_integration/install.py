@@ -295,7 +295,27 @@ CUSTOM_FIELDS = {
 			"options": "Shopify Image Alt",
 			"label": "Image Alt Text",
 			"insert_after": "shopify_collections",
-		}
+		},
+	],
+	# Collections every product in the group -- or in a group under it -- belongs to on the
+	# website. Worked out when a product is pushed, never copied onto the Item: the website
+	# tool replaces the Item's own table whole whenever it saves.
+	"Item Group": [
+		{
+			"fieldname": "shopify_website_section",
+			"fieldtype": "Section Break",
+			"label": "Shopify Website",
+			"insert_after": END_OF_FORM,
+			"collapsible": 1,
+		},
+		{
+			"fieldname": "shopify_default_collections",
+			"fieldtype": "Table",
+			"options": "Shopify Item Collection",
+			"label": "Default Website Collections",
+			"insert_after": "shopify_website_section",
+			"description": "Manual Shopify collections for every published product in this group and the groups under it, on top of the collections set on each Item. Automatic collections and the GST tax collections cannot be used here.",
+		},
 	],
 	"Customer": [
 		{

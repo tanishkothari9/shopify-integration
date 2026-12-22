@@ -90,7 +90,12 @@ doc_events: dict = {
 	# A group's tax rules move every published item under it, which is why this is queued
 	# per item rather than done in the save.
 	"Item Group": {
-		"on_update": "shopify_integration.outbound.collections.on_item_group_change",
+		"on_update": [
+			"shopify_integration.outbound.collections.on_item_group_change",
+			# Its Default Website Collections, or its place in the tree, changed: every
+			# published product under it is re-checked through the queue.
+			"shopify_integration.outbound.website_collections.on_item_group_change",
+		],
 	},
 	# Every physical stock movement: POS, Delivery Note, Stock Entry, Purchase Receipt,
 	# Reconciliation. ERPNext creates SLEs via sle.submit(), so doc events do fire here.

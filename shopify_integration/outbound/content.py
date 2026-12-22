@@ -150,7 +150,9 @@ def website_payload(store_doc, item, *, creating: bool) -> dict:
 		payload["seo"] = seo
 
 	tags = tags_of(item)
-	if tags:
+	if tags or not creating:
+		# On update the empty list goes too. Leaving it out made clearing every tag in
+		# ERPNext impossible: Shopify kept the old ones for good.
 		payload["tags"] = tags
 
 	category = cstr(item.get("shopify_product_category")).strip()
@@ -228,7 +230,35 @@ def record_app_collections(link_name: str, gids: list[str]) -> None:
 	)
 
 
-def collection_plan(store_doc, item, link_name: str, describe) -> dict:
+def group_default_collections(item_group: str | None) -> list[dict]:
+	"""The Default Website Collections of a group and every group above it, root first.
+
+	Read from the child rows directly, so a site whose Item Group has not had the field
+	added yet -- new code runs for a few minutes before a migrate -- simply has none.
+	"""
+	chain: list[str] = []
+	group = cstr(item_group)
+	while group and group not in chain:
+		chain.append(group)
+		group = cstr(frappe.db.get_value("Item Group", group, "parent_item_group"))
+	if not chain:
+		return []
+	chain.reverse()
+
+	rows = frappe.get_all(
+		"Shopify Item Collection",
+		filters={"parenttype": "Item Group", "parentfield": "shopify_default_collections", "parent": ["in", chain]},
+		fields=["parent", "collection_gid", "collection_title", "idx"],
+	)
+	rows.sort(key=lambda row: (chain.index(row.parent), row.idx))
+	return [
+		{"gid": cstr(row.collection_gid).strip(), "title": cstr(row.collection_title), "group": row.parent}
+		for row in rows
+		if cstr(row.collection_gid).strip()
+	]
+
+
+def collection_plan(store_doc, item, link_name: str, describe, membership=None) -> dict:
 	"""What to join, what to leave, and what could not be done.
 
 	`describe` is called with the collection GIDs and returns `{gid: {title, automatic}}`.
@@ -246,22 +276,33 @@ def collection_plan(store_doc, item, link_name: str, describe) -> dict:
 	  rules and refuses to be joined; saying so is more use than an API error.
 	* **Only the app's own additions are removed.** A collection the merchant added by hand
 	  in the Shopify admin is theirs. The record on the link is what tells them apart.
+
+	What the product should be in is its own rows plus its Item Group's defaults, and those of
+	every group above it. `membership`, when given, returns the collections the product is
+	actually in, so one someone took it out of is joined again rather than assumed.
 	"""
 	from shopify_integration.outbound.collections import tax_collection_map
 
 	problems: list[str] = []
 	reserved = {gid for gid in tax_collection_map(store_doc).values() if gid}
 
+	sources = [
+		(cstr(row.collection_gid).strip(), cstr(row.collection_title), item.name)
+		for row in item.get("shopify_collections") or []
+	]
+	sources += [
+		(row["gid"], row["title"], f"Item Group {row['group']}")
+		for row in group_default_collections(item.get("item_group"))
+	]
+
 	wanted: list[str] = []
-	for row in item.get("shopify_collections") or []:
-		gid = cstr(row.collection_gid).strip()
+	for gid, title, where in sources:
 		if not gid:
 			continue
 		if gid in reserved:
 			problems.append(
-				f"{item.name}: {cstr(row.collection_title) or gid} is one of this store's GST tax "
-				"collections. Membership of those follows the item's tax template and is not "
-				"set by hand -- remove the row."
+				f"{where}: {title or gid} is one of this store's GST tax collections. Membership "
+				"of those follows the item's tax template and is not set by hand -- remove the row."
 			)
 			continue
 		if gid not in wanted:
@@ -284,9 +325,20 @@ def collection_plan(store_doc, item, link_name: str, describe) -> dict:
 			continue
 		joinable.append(gid)
 
-	# Only ever out of what we put in. Anything else on the product is the merchant's.
-	to_leave = [gid for gid in previously if gid not in joinable]
-	to_join = [gid for gid in joinable if gid not in previously]
+	current = membership() if membership is not None and (joinable or previously) else None
+
+	# Only ever out of what we put in. Anything else on the product is the merchant's. And
+	# only out of collections that still exist: asking Shopify to leave a deleted one fails
+	# the whole update, and the record forgets it because `owned` no longer lists it.
+	to_leave = [
+		gid
+		for gid in previously
+		if gid not in joinable and gid in known and (current is None or gid in current)
+	]
+	if current is None:
+		to_join = [gid for gid in joinable if gid not in previously]
+	else:
+		to_join = [gid for gid in joinable if gid not in current]
 
 	return {
 		"join": to_join,

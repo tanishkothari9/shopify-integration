@@ -186,3 +186,62 @@ def _publish(client: ShopifyClient, store: str, gid: str) -> bool:
 			"but customers cannot see it; calling create_manual_collection again retries."
 		)
 		return False
+
+
+@frappe.whitelist()
+def item_group_collections(store: str | None = None) -> dict:
+	"""Every Item Group's effective Default Website Collections, for the website tool.
+
+	Returns ``{"groups": {"<Item Group>": [{"gid", "title"}]}}``: a group's own rows after
+	those of the groups above it, each collection once. Groups with none are left out, and
+	nothing set up at all is ``{"groups": {}}``. The GST tax collections are never listed;
+	without a store named, those of every enabled store are left out.
+
+	Read only, so GET is allowed, for anyone who may read Item Groups.
+	"""
+	frappe.has_permission("Item Group", "read", throw=True)
+
+	rows = frappe.get_all(
+		"Shopify Item Collection",
+		filters={"parenttype": "Item Group", "parentfield": "shopify_default_collections"},
+		fields=["parent", "collection_gid", "collection_title", "idx"],
+		order_by="idx asc",
+	)
+	if not rows:
+		return {"groups": {}}
+
+	stores = [store] if store else frappe.get_all("Shopify Store", filters={"enabled": 1}, pluck="name")
+	reserved = {
+		gid
+		for name in stores
+		if frappe.db.exists("Shopify Store", name)
+		for gid in tax_collection_map(frappe.get_cached_doc("Shopify Store", name)).values()
+		if gid
+	}
+
+	own: dict[str, list] = {}
+	for row in rows:
+		own.setdefault(row.parent, []).append(row)
+	parents = {
+		group.name: cstr(group.parent_item_group)
+		for group in frappe.get_all("Item Group", fields=["name", "parent_item_group"])
+	}
+
+	groups: dict[str, list[dict]] = {}
+	for group in parents:
+		chain: list[str] = []
+		current = group
+		while current and current not in chain:
+			chain.append(current)
+			current = parents.get(current, "")
+		effective, seen = [], set()
+		for ancestor in reversed(chain):
+			for row in own.get(ancestor, []):
+				gid = cstr(row.collection_gid).strip()
+				if not gid or gid in seen or gid in reserved:
+					continue
+				seen.add(gid)
+				effective.append({"gid": gid, "title": cstr(row.collection_title)})
+		if effective:
+			groups[group] = effective
+	return {"groups": groups}

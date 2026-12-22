@@ -19,6 +19,7 @@ inbound writer did not mark its saves.
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 
 import frappe
@@ -256,6 +257,10 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# "Kurta Set - Red / XXL".
 			subject = frappe.get_cached_value("Item", item_code, "variant_of") or item_code
 			item = frappe.get_doc("Item", subject)
+
+			if _row_asks(row, "collections_only"):
+				_push_website_collections(client, frappe.get_cached_doc("Shopify Store", store), item, link)
+				continue
 
 			# Only what ERPNext actually owns. Shopify holds the storefront copy: the title a
 			# customer reads and the description someone wrote for the product page. Sending
@@ -1652,7 +1657,44 @@ def _collection_plan(client: ShopifyClient, store_doc, item, link) -> dict:
 				}
 		return found
 
-	return collection_plan(store_doc, item, link.name, describe)
+	def membership() -> set[str]:
+		from shopify_integration.outbound.collections import _current_collections
+
+		return _current_collections(client, link.product_gid)
+
+	return collection_plan(store_doc, item, link.name, describe, membership=membership)
+
+
+def _push_website_collections(client: ShopifyClient, store_doc, item, link) -> None:
+	"""Only the manual collections: what a group's defaults changing, or the nightly check,
+	asks for. The rest of the product is not touched, so a few hundred of these cost a few
+	hundred small calls rather than a few hundred full product pushes."""
+	if not store_doc.get("sync_website_content"):
+		return
+
+	plan = _collection_plan(client, store_doc, item, link)
+	payload: dict = {"id": link.product_gid}
+	if plan["join"]:
+		payload["collectionsToJoin"] = plan["join"]
+	if plan["leave"]:
+		payload["collectionsToLeave"] = plan["leave"]
+	if len(payload) > 1:
+		client.execute(load_query("product_update"), {"product": payload}, cost_hint=10)
+	record_app_collections(link.name, plan["owned"])
+	if plan["problems"]:
+		raise ContentError("\n".join(plan["problems"]))
+
+
+def _row_asks(row: dict, flag: str) -> bool:
+	"""Whether a queue row's payload carries this flag. The payload is a hint about what to
+	do, never a value to send: what is sent is always read at drain time."""
+	payload = row.get("payload")
+	if isinstance(payload, str):
+		try:
+			payload = json.loads(payload)
+		except ValueError:
+			return False
+	return bool(isinstance(payload, dict) and payload.get(flag))
 
 
 def _push_metafields(client: ShopifyClient, store_doc, item, link) -> list[str]:
