@@ -669,7 +669,9 @@ def retry_failed_rows(store: str, *, only_store_disabled: bool = False) -> dict:
 	return {"retried": retried, "cleared": cleared, "superseded": superseded}
 
 
-#: How far back the automatic stock retry looks. Past a day the nightly check has been round.
+#: How long after a stock row was first queued the automatic retry keeps trying it. Measured
+#: from its creation, so a row that keeps failing does stop, and stays Failed where a person
+#: sees it; by then the nightly check has been round as well.
 STOCK_RETRY_WINDOW_HOURS = 24
 
 #: Rows the automatic stock retry hands back per pass.
@@ -691,7 +693,7 @@ def retry_failed_stock() -> int:
 		filters={
 			"state": "Failed",
 			"operation": "inventory",
-			"modified": [">=", cutoff],
+			"creation": [">=", cutoff],
 			"last_error": ["like", "Giving up after%"],
 		},
 		fields=["name", "store", "dedupe_key"],

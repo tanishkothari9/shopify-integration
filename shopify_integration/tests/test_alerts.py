@@ -156,48 +156,99 @@ class TestEmailIsOptional(AlertCase):
 			self.assertTrue(self._alert().called)
 
 
-class TestTheWebhookCheck(AlertCase):
-	TARGET_SITE = "https://shop.example.com"
+class _Subscriptions:
+	"""The shop's webhook subscriptions, which the real `register` reads, adds to and deletes."""
 
-	def _run(self, present: tuple[str, ...], site=TARGET_SITE):
+	def __init__(self, nodes: dict[str, list[str]]):
+		from shopify_integration.api.webhooks import to_graphql_topic
+
+		self.nodes = [
+			{
+				"id": f"gid://shopify/WebhookSubscription/{n}-{i}",
+				"topic": to_graphql_topic(topic),
+				"endpoint": {"callbackUrl": url},
+			}
+			for n, (topic, urls) in enumerate(nodes.items())
+			for i, url in enumerate(urls)
+		]
+		self.created: list[str] = []
+		self.deleted: list[str] = []
+
+	def paginate(self, query, variables, connection_path, **kwargs):
+		yield from list(self.nodes)
+
+	def execute(self, query, variables=None, **kwargs):
+		if "webhookSubscriptionCreate(" in query:
+			self.created.append(variables["topic"])
+			return {"webhookSubscriptionCreate": {"webhookSubscription": {"id": "new"}, "userErrors": []}}
+		if "webhookSubscriptionDelete(" in query:
+			self.deleted.append(variables["id"])
+			return {
+				"webhookSubscriptionDelete": {
+					"deletedWebhookSubscriptionId": variables["id"],
+					"userErrors": [],
+				}
+			}
+		raise AssertionError(query[:60])
+
+
+class TestTheWebhookCheck(AlertCase):
+	SITE = "https://shop.example.com"
+	OTHER = "https://test.shop.example.com/api/method/shopify_integration.inbound.webhook.webhook"
+
+	def _run(self, subscriptions: dict[str, list[str]], site=SITE):
 		from shopify_integration.api import webhooks
 
-		target = webhooks.callback_url(site)
-		existing = {
-			topic: [{"id": f"gid://w/{n}", "endpoint": {"callbackUrl": target}}]
-			for n, topic in enumerate(present)
-		}
+		shop = _Subscriptions(subscriptions)
 		self.made.append(("Shopify Store", self.store))
 		with (
-			patch.object(webhooks.ShopifyClient, "for_store"),
+			patch.object(webhooks.ShopifyClient, "for_store", return_value=shop),
 			patch("frappe.utils.get_url", return_value=site),
-			patch.object(webhooks, "existing_subscriptions", return_value=existing),
-			patch.object(
-				webhooks,
-				"register",
-				return_value={"created": ["orders/paid"], "replaced": [], "failed": []},
-			) as register,
 		):
 			result = webhooks.check_store(self.store)
-		return result, register
+		return result, shop
+
+	def _all_here(self, site=SITE, **overrides):
+		from shopify_integration.api.webhooks import REQUIRED_TOPICS, callback_url
+
+		subscriptions = {topic: [callback_url(site)] for topic in REQUIRED_TOPICS}
+		subscriptions.update(overrides)
+		return {topic: urls for topic, urls in subscriptions.items() if urls is not None}
 
 	def test_all_present_does_nothing(self):
-		from shopify_integration.api.webhooks import REQUIRED_TOPICS
+		result, shop = self._run(self._all_here())
+		self.assertEqual(result["missing"], [])
+		self.assertEqual((shop.created, shop.deleted), ([], []))
+		self.assertEqual(self.alerts_for("Shopify Store", self.store), [])
 
-		result, register = self._run(REQUIRED_TOPICS)
-		self.assertEqual(result, {"missing": []})
-		register.assert_not_called()
-
-	def test_only_the_missing_topic_is_registered(self):
-		from shopify_integration.api.webhooks import REQUIRED_TOPICS
-
-		result, register = self._run(tuple(t for t in REQUIRED_TOPICS if t != "orders/paid"))
+	def test_a_topic_with_no_subscription_is_created(self):
+		subscriptions = self._all_here()
+		del subscriptions["orders/paid"]
+		result, shop = self._run(subscriptions)
 		self.assertEqual(result["missing"], ["orders/paid"])
-		self.assertEqual(register.call_args.kwargs["topics"], ("orders/paid",))
+		self.assertEqual(shop.created, ["ORDERS_PAID"])
+		self.assertEqual(shop.deleted, [])
 
-	def test_an_address_shopify_cannot_reach_is_not_registered_but_reported(self):
-		result, register = self._run((), site="http://localhost:8000")
-		register.assert_not_called()
+	def test_a_topic_subscribed_elsewhere_is_left_alone_and_reported(self):
+		"""A copy of the live database on the test site must never pull the live webhooks."""
+		result, shop = self._run(self._all_here(**{"orders/create": [self.OTHER]}))
+		self.assertEqual((shop.created, shop.deleted), ([], []), "the live subscription was moved")
+		self.assertEqual(result["elsewhere"], ["orders/create"])
+		made = self.alerts_for("Shopify Store", self.store)
+		self.assertEqual(len(made), 1)
+		self.assertIn("test.shop.example.com", made[0].email_content)
+
+	def test_both_at_once_only_adds(self):
+		subscriptions = self._all_here(**{"orders/create": [self.OTHER]})
+		del subscriptions["refunds/create"]
+		result, shop = self._run(subscriptions)
+		self.assertEqual(shop.created, ["REFUNDS_CREATE"])
+		self.assertEqual(shop.deleted, [])
+		self.assertEqual(result["elsewhere"], ["orders/create"])
+
+	def test_an_address_shopify_cannot_reach_creates_nothing_but_reports(self):
+		result, shop = self._run({}, site="http://localhost:8000")
+		self.assertEqual((shop.created, shop.deleted), ([], []))
 		self.assertEqual(result["registered"], [])
 		self.assertEqual(len(self.alerts_for("Shopify Store", self.store)), 1)
 

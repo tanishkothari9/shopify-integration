@@ -38,7 +38,7 @@ def items_awaiting_import(store: str, client=None) -> set[str]:
 	logs = frappe.get_all(
 		"Shopify Event Log",
 		filters={"store": store, "status": ["in", ["Queued", "Error"]], "topic": ["in", list(ORDER_TOPICS)]},
-		fields=["name", "payload"],
+		fields=["name", "payload", "status"],
 	)
 	held: set[str] = set()
 	for log in logs:
@@ -47,10 +47,19 @@ def items_awaiting_import(store: str, client=None) -> set[str]:
 		if order_gid and order_imported(store, order_gid):
 			continue
 
+		if data.get("cancelled_at"):
+			continue
+
 		lines = data.get("line_items")
-		if lines is None and order_gid:
-			# An event the nightly reconcile replayed carries only the order's id.
-			lines = _lines_from_shopify(store, order_gid, client)
+		# A failed event is asked about on Shopify: if the order has since been cancelled there,
+		# nothing will ever import it and nothing was sold, so it holds nothing. An event the
+		# nightly reconcile replayed carries only the order's id, so it is asked for its lines.
+		if order_gid and (lines is None or log.status == "Error"):
+			order = _order_from_shopify(store, order_gid, client)
+			if order["cancelled"]:
+				continue
+			if lines is None:
+				lines = order["lines"]
 		for line in lines or []:
 			code = _item_for_line(store, line)
 			if code:
@@ -59,12 +68,9 @@ def items_awaiting_import(store: str, client=None) -> set[str]:
 
 
 def order_imported(store: str, order_gid: str) -> bool:
-	"""Whether ERPNext has this order's Sales Order, whose reservation already counts."""
-	return bool(
-		frappe.db.exists(
-			"Sales Order", {"shopify_store": store, "shopify_order_gid": order_gid, "docstatus": ["<", 2]}
-		)
-	)
+	"""Whether ERPNext has booked this order. At any docstatus: a live one's reservation is in
+	ERPNext's figure already, and one a person cancelled was cancelled on purpose."""
+	return bool(frappe.db.exists("Sales Order", {"shopify_store": store, "shopify_order_gid": order_gid}))
 
 
 def _parse(payload: str | None) -> dict:
@@ -83,8 +89,8 @@ def _order_gid(data: dict) -> str | None:
 	return f"gid://shopify/Order/{numeric}" if numeric else None
 
 
-def _lines_from_shopify(store: str, order_gid: str, client) -> list[dict]:
-	"""The order's lines, as {sku, variant_id}, remembered for an hour."""
+def _order_from_shopify(store: str, order_gid: str, client) -> dict:
+	"""{"lines": [{sku, variant_id}], "cancelled": bool} for the order, remembered for an hour."""
 	cache_key = f"shopify_order_lines:{store}:{order_gid}"
 	remembered = frappe.cache().get_value(cache_key, expires=True)
 	if remembered is not None:
@@ -94,12 +100,16 @@ def _lines_from_shopify(store: str, order_gid: str, client) -> list[dict]:
 
 	client = client or ShopifyClient.for_store(store)
 	data = client.execute(load_query("order_by_id"), {"id": order_gid}, cost_hint=20)
-	lines = [
-		{"sku": node.get("sku"), "variant_id": ((node.get("variant") or {}).get("id"))}
-		for node in ((data.get("order") or {}).get("lineItems") or {}).get("nodes") or []
-	]
-	frappe.cache().set_value(cache_key, lines, expires_in_sec=LINES_TTL_SECONDS)
-	return lines
+	order = data.get("order") or {}
+	found = {
+		"lines": [
+			{"sku": node.get("sku"), "variant_id": ((node.get("variant") or {}).get("id"))}
+			for node in (order.get("lineItems") or {}).get("nodes") or []
+		],
+		"cancelled": bool(order.get("cancelledAt")),
+	}
+	frappe.cache().set_value(cache_key, found, expires_in_sec=LINES_TTL_SECONDS)
+	return found
 
 
 def _item_for_line(store: str, line: dict) -> str | None:

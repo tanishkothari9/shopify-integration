@@ -18,7 +18,7 @@ from shopify_integration.tests.fake_shopify import ShopCase
 from shopify_integration.tests.test_integration import a_test_store
 
 
-def _row(store, operation, state, last_error, modified=None):
+def _row(store, operation, state, last_error, created=None):
 	doc = frappe.new_doc("Shopify Sync Queue")
 	doc.store = store
 	doc.operation = operation
@@ -28,13 +28,8 @@ def _row(store, operation, state, last_error, modified=None):
 	doc.insert(ignore_permissions=True)
 	values = {"state": state, "last_error": last_error, "pending_dedupe_key": None, "attempts": 5}
 	frappe.db.set_value("Shopify Sync Queue", doc.name, values, update_modified=False)
-	frappe.db.set_value(
-		"Shopify Sync Queue",
-		doc.name,
-		"modified",
-		modified or frappe.utils.now_datetime(),
-		update_modified=False,
-	)
+	if created:
+		frappe.db.set_value("Shopify Sync Queue", doc.name, "creation", created, update_modified=False)
 	frappe.db.commit()
 	return doc.name
 
@@ -55,7 +50,7 @@ class TestFailedStockIsRetried(ShopCase):
 			"inventory",
 			"Failed",
 			"Giving up after 5 attempts. ShopifyTransportError: 502",
-			modified=frappe.utils.add_days(frappe.utils.now_datetime(), -2),
+			created=frappe.utils.add_days(frappe.utils.now_datetime(), -2),
 		)
 
 		engine.retry_failed_stock()
@@ -64,7 +59,7 @@ class TestFailedStockIsRetried(ShopCase):
 		self.assertEqual(state(temporary), ("Pending", 0))
 		self.assertEqual(state(refused)[0], "Failed", "a refusal is a person's to look at")
 		self.assertEqual(state(product)[0], "Failed")
-		self.assertEqual(state(old)[0], "Failed", "past a day the nightly check has been round")
+		self.assertEqual(state(old)[0], "Failed", "a row a day old that keeps failing has to stop")
 
 
 class TestStockGoesFirst(ShopCase):

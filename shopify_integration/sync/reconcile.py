@@ -294,11 +294,16 @@ def reconcile_orders(store_doc) -> dict:
 		checked += 1
 		order_gid = node.get("id")
 
-		exists = frappe.db.exists(
+		booked = frappe.get_all(
 			"Sales Order",
-			{"shopify_store": store_doc.name, "shopify_order_gid": order_gid, "docstatus": ["<", 2]},
+			filters={"shopify_store": store_doc.name, "shopify_order_gid": order_gid},
+			pluck="docstatus",
 		)
-		if exists:
+		if booked and all(status == 2 for status in booked):
+			# Booked, then cancelled in ERPNext by a person. That is a decision, not a gap:
+			# replaying it every night would only fail, give up and be revived again.
+			continue
+		if booked:
 			# Present, but possibly behind. An order whose orders/paid or refunds/create job
 			# was lost exists here perfectly well and is still wrong -- unpaid, unshipped or
 			# unrefunded -- and the missing-order check above can never see that.
@@ -409,17 +414,23 @@ def _replay_log(store: str, topic: str, gid: str, webhook_id: str) -> str | None
 	The webhook id is unique, so it is what keeps a gap seen two nights running from being
 	queued twice. But it used to keep it from being queued *ever* again: a replay that failed
 	and gave up stayed given up, and every later night saw the same gap and did nothing. A
-	log that is in flight, being retried, or done is left alone; one that has stopped
-	trying is given a fresh start.
+	log that is in flight, being retried, or done is left alone; one that used up its
+	attempts is given a fresh start. One that was refused -- stopped on purpose, because a
+	person has to change something first -- stays stopped.
 	"""
+	from shopify_integration.shopify_integration.doctype.shopify_event_log.shopify_event_log import (
+		ShopifyEventLog,
+	)
+
 	existing = frappe.db.get_value(
 		"Shopify Event Log",
 		{"webhook_id": webhook_id},
-		["name", "status", "next_attempt_at"],
+		["name", "status", "next_attempt_at", "attempts"],
 		as_dict=True,
 	)
 	if existing:
-		if existing.status != "Error" or existing.next_attempt_at:
+		gave_up = cint(existing.attempts) >= ShopifyEventLog.MAX_ATTEMPTS
+		if existing.status != "Error" or existing.next_attempt_at or not gave_up:
 			return None
 		frappe.db.set_value(
 			"Shopify Event Log",

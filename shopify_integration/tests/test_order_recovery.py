@@ -79,6 +79,21 @@ class TestAMissedPaidOrderComesBackWhole(RecoveryCase):
 		self.assertEqual(result["payments_replayed"], 0)
 
 
+class TestAnOrderCancelledInErpnext(RecoveryCase):
+	def test_is_neither_replayed_nor_checked(self):
+		real_get_all = frappe.get_all
+
+		def get_all(doctype, *args, **kwargs):
+			if doctype == "Sales Order":
+				return [2]
+			return real_get_all(doctype, *args, **kwargs)
+
+		with patch.object(reconcile.frappe, "get_all", side_effect=get_all):
+			result, _, enqueue = self.run_with([self.node("PAID")])
+		self.assertEqual((result["missing"], result["replayed"], result["payments_replayed"]), (0, 0, 0))
+		enqueue.assert_not_called()
+
+
 class TestTheWindow(RecoveryCase):
 	def test_it_looks_back_two_weeks_by_last_change(self):
 		_, client, _ = self.run_with([])
@@ -129,6 +144,14 @@ class TestAFailedReplayIsNotBlockedForEver(RecoveryCase):
 			frappe.db.get_value("Shopify Event Log", name, ["status", "attempts"]), ("Queued", 0)
 		)
 		enqueue.assert_called_once()
+
+	def test_one_that_was_refused_stays_stopped(self):
+		"""mark_refused stops an event on purpose: a person has to change something first."""
+		gid, name = self._log("Error", attempts=0)
+		with patch.object(frappe, "enqueue") as enqueue:
+			self.assertFalse(reconcile._replay(self.store, "orders/paid", gid))
+		enqueue.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Shopify Event Log", name, "status"), "Error")
 
 	def test_one_still_being_retried_is_left_to_the_sweep(self):
 		gid, _ = self._log("Error", next_attempt_at=frappe.utils.add_to_date(None, minutes=5), attempts=2)

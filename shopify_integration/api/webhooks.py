@@ -19,6 +19,7 @@ is disabled. Users are never asked to configure webhooks by hand.
 from __future__ import annotations
 
 import frappe
+from frappe.utils import cstr
 
 from shopify_integration.api.client import ShopifyClient, load_query
 
@@ -165,13 +166,17 @@ def unregister(client: ShopifyClient, topics: tuple[str, ...] = REQUIRED_TOPICS)
 
 
 def check_all_stores() -> dict:
-	"""Hourly: every enabled store still has every topic, at this site's address.
+	"""Hourly: every enabled store still has every topic it needs.
 
 	Subscriptions were registered once, when a store was switched on, and never looked at
-	again. One deleted in the Shopify admin, or lost when Shopify gave up on a failing
-	endpoint, meant orders silently stopped arriving. This adds back only what is missing
-	-- a topic with a subscription at the right address is left alone, so the check never
-	makes a duplicate -- and says so when it cannot.
+	again. One deleted in the Shopify admin, or dropped by Shopify after an endpoint kept
+	failing, meant orders silently stopped arriving.
+
+	Add-only, unlike switching a store on. A topic with no subscription at all is created; a
+	topic subscribed somewhere else is reported and left exactly as it is. `register` replaces
+	subscriptions at another address, which is right when a person switches a store on and
+	wrong for a job nobody is watching: a changed host_name, or a copy of the live database
+	restored onto the test site, would otherwise move the live shop's webhooks away from it.
 	"""
 	checked = {}
 	for store in frappe.get_all("Shopify Store", filters={"enabled": 1}, pluck="name"):
@@ -193,28 +198,41 @@ def check_store(store: str) -> dict:
 	site_url = get_url()
 	target = callback_url(site_url)
 	existing = existing_subscriptions(client)
-	missing = tuple(
-		topic
-		for topic in REQUIRED_TOPICS
-		if not any(
-			(node.get("endpoint") or {}).get("callbackUrl") == target for node in existing.get(topic) or []
-		)
-	)
-	if not missing:
-		return {"missing": []}
 
-	if not target.startswith("https://"):
-		# Not an address Shopify can reach, so registering it would move working
-		# subscriptions somewhere dead. Say so instead.
+	missing, elsewhere = [], {}
+	for topic in REQUIRED_TOPICS:
+		addresses = [
+			cstr((node.get("endpoint") or {}).get("callbackUrl")) for node in existing.get(topic) or []
+		]
+		if not addresses:
+			missing.append(topic)
+		elif target not in addresses:
+			elsewhere[topic] = addresses
+
+	if elsewhere:
+		others = sorted({address for addresses in elsewhere.values() for address in addresses})
 		_alert(
 			store,
-			f"{len(missing)} webhook topic(s) are missing ({', '.join(missing)}), and this site's own "
-			f"address ({target}) is not https, so they were not re-registered from here. Check the "
-			"site's host_name, then switch the store off and on again.",
+			f"{len(elsewhere)} webhook topic(s) ({', '.join(elsewhere)}) are subscribed at "
+			f"{', '.join(others)}, not at this site's address {target}. Nothing was changed. If this "
+			"site is the one that should receive them, switch the store off and on again here; if "
+			"not, this site is a copy and its store should be switched off.",
 		)
-		return {"missing": list(missing), "registered": []}
 
-	result = register(client, site_url, topics=missing)
+	if not missing:
+		return {"missing": [], "elsewhere": sorted(elsewhere)}
+
+	if not target.startswith("https://"):
+		_alert(
+			store,
+			f"{len(missing)} webhook topic(s) have no subscription ({', '.join(missing)}), and this "
+			f"site's own address ({target}) is not https, so they were not created from here. Check "
+			"the site's host_name, then switch the store off and on again.",
+		)
+		return {"missing": missing, "registered": [], "elsewhere": sorted(elsewhere)}
+
+	# Only topics with no subscription at all, so `register` finds nothing to replace.
+	result = register(client, site_url, topics=tuple(missing))
 	if result["failed"]:
 		_alert(
 			store,
@@ -223,12 +241,13 @@ def check_store(store: str) -> dict:
 			"on those topics will not arrive until this is put right. The Error Log has Shopify's reason.",
 		)
 	frappe.logger("shopify_integration").warning(
-		f"Webhook check for {store}: {len(missing)} topic(s) were missing; {result}"
+		f"Webhook check for {store}: {len(missing)} topic(s) had no subscription; {result}"
 	)
 	return {
-		"missing": list(missing),
-		"registered": result["created"] + result["replaced"],
+		"missing": missing,
+		"registered": result["created"],
 		"failed": result["failed"],
+		"elsewhere": sorted(elsewhere),
 	}
 
 

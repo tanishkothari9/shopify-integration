@@ -21,9 +21,10 @@ from shopify_integration.tests.test_inventory import LOCATION, InventoryTestCase
 class _Shop:
 	"""Shopify's count at the location, and a record of what was set."""
 
-	def __init__(self, current: int | None, variant: str | None = None):
+	def __init__(self, current: int | None, variant: str | None = None, cancelled: bool = False):
 		self.current = current
 		self.variant = variant
+		self.cancelled = cancelled
 		self.sent: list[dict] = []
 
 	def execute(self, query, variables=None, **kwargs):
@@ -41,7 +42,12 @@ class _Shop:
 			self.sent.extend(variables["input"]["quantities"])
 			return {"inventorySetQuantities": {"inventoryAdjustmentGroup": {"id": "x"}, "userErrors": []}}
 		if "query order(" in query:
-			return {"order": {"lineItems": {"nodes": [{"sku": None, "variant": {"id": self.variant}}]}}}
+			return {
+				"order": {
+					"cancelledAt": "2026-12-20T10:00:00Z" if self.cancelled else None,
+					"lineItems": {"nodes": [{"sku": None, "variant": {"id": self.variant}}]},
+				}
+			}
 		raise AssertionError(query[:60])
 
 
@@ -123,17 +129,30 @@ class TestWhichItemsAreHeld(StockHoldCase):
 
 	def test_an_item_in_a_failed_order_is_held(self):
 		self.order_event("Error")
-		self.assertIn(self.item_code, open_orders.items_awaiting_import(self.store))
+		self.assertIn(self.item_code, open_orders.items_awaiting_import(self.store, _Shop(0)))
+
+	def test_a_failed_order_cancelled_on_shopify_holds_nothing(self):
+		"""Nothing will ever import it, and nothing was sold."""
+		self.order_event("Error")
+		self.assertNotIn(
+			self.item_code, open_orders.items_awaiting_import(self.store, _Shop(0, cancelled=True))
+		)
 
 	def test_a_finished_order_holds_nothing(self):
 		self.order_event("Success")
 		self.assertNotIn(self.item_code, open_orders.items_awaiting_import(self.store))
 
 	def test_an_order_erpnext_already_has_holds_nothing(self):
-		"""Its Sales Order reserves the piece, so ERPNext's figure is already right."""
+		"""Its Sales Order reserves the piece, so ERPNext's figure is already right -- and one a
+		person cancelled in ERPNext was cancelled on purpose."""
 		self.order_event("Error")
 		with patch.object(open_orders, "order_imported", return_value=True):
-			self.assertNotIn(self.item_code, open_orders.items_awaiting_import(self.store))
+			self.assertNotIn(self.item_code, open_orders.items_awaiting_import(self.store, _Shop(0)))
+
+	def test_a_cancelled_sales_order_still_counts_as_booked(self):
+		with patch.object(open_orders.frappe.db, "exists", return_value="SAL-ORD-CANCELLED") as exists:
+			self.assertTrue(open_orders.order_imported(self.store, "gid://shopify/Order/1"))
+		self.assertNotIn("docstatus", exists.call_args.args[1])
 
 	def test_a_replayed_event_learns_its_items_from_shopify(self):
 		"""The nightly replay stores only the order's id."""
