@@ -115,6 +115,27 @@ class _Client:
 
 		if "variantMedia" in variables:
 			self.attached.extend(variables["variantMedia"])
+			# What Shopify refuses: a variant holds one media, so more than one id in an entry,
+			# or any for a variant that has one, is an error -- and then nothing is attached.
+			errors = []
+			for index, entry in enumerate(variables["variantMedia"]):
+				if len(entry["mediaIds"]) != 1:
+					errors.append(
+						{
+							"field": ["variantMedia", str(index), "mediaIds"],
+							"message": "Only one mediaId is allowed per media input.",
+						}
+					)
+				elif self.variant_media.get(entry["variantId"]):
+					errors.append(
+						{
+							"code": "PRODUCT_VARIANT_ALREADY_HAS_MEDIA",
+							"field": ["variantMedia", str(index), "variantId"],
+							"message": "The given variant already has attached media.",
+						}
+					)
+			if errors:
+				return {"productVariantAppendMedia": {"productVariants": None, "userErrors": errors}}
 			for entry in variables["variantMedia"]:
 				self.variant_media.setdefault(entry["variantId"], []).extend(entry["mediaIds"])
 			return {
@@ -470,6 +491,45 @@ class TestVariants(MediaCase):
 		sync_item_media(client, self.store_doc, variant)
 
 		self.assertEqual(client.attached, [])
+
+	def test_a_colour_with_several_photos_gets_its_first(self):
+		"""25 Dec: four photos on one colour, and Shopify refused the lot."""
+		attribute = _an_attribute()
+		template = TestWhatErpnextSaysTheProductShouldHave._template(self, attribute)
+		variant = self._item(image="/files/front.png", variant_of=template, attributes={attribute: "Large"})
+		back = self._attach(variant, "back.png")
+		self._link(template)
+		self._link(variant, variant="gid://shopify/ProductVariant/large", template=template)
+		client = _Client()
+
+		result = sync_item_media(client, self.store_doc, variant)
+
+		self.assertEqual(
+			client.media_ids(),
+			[media_id("/files/front.png"), media_id(back.file_url)],
+			"every photo is on the product",
+		)
+		self.assertEqual(
+			client.attached,
+			[{"variantId": "gid://shopify/ProductVariant/large", "mediaIds": [media_id("/files/front.png")]}],
+			"and the first is the colour's own",
+		)
+		self.assertEqual(result["variants"], 1)
+
+	def test_a_variant_that_already_has_a_photo_keeps_it(self):
+		attribute = _an_attribute()
+		template = TestWhatErpnextSaysTheProductShouldHave._template(self, attribute)
+		variant = self._item(image="/files/small.png", variant_of=template, attributes={attribute: "Small"})
+		self._link(template)
+		self._link(variant, variant="gid://shopify/ProductVariant/small", template=template)
+		client = _Client(variant_media={"gid://shopify/ProductVariant/small": [THEIRS]})
+
+		result = sync_item_media(client, self.store_doc, variant)
+
+		self.assertIn(media_id("/files/small.png"), client.media_ids())
+		self.assertEqual(client.attached, [])
+		self.assertEqual(client.variant_media["gid://shopify/ProductVariant/small"], [THEIRS])
+		self.assertEqual(result["variants"], 0)
 
 
 class TestWhenShopifyCannotProcessIt(MediaCase):

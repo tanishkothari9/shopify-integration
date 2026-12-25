@@ -1,0 +1,10 @@
+# Delete one metafield definition, leaving any values that used it in place.
+#
+# Only asked for the item-code definition, and only when it has the wrong type and no
+# product carries it yet: Shopify cannot change a definition's type into `id`.
+mutation MetafieldDefinitionDelete($id: ID!) {
+  metafieldDefinitionDelete(id: $id, deleteAllAssociatedMetafields: false) {
+    deletedDefinitionId
+    userErrors { field message code }
+  }
+}

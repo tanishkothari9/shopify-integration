@@ -32,6 +32,7 @@ from shopify_integration.exceptions import (
 	Deferred,
 	OnlinePublishFailed,
 	PartialFailure,
+	ShopifyGraphQLError,
 	ShopifyThrottled,
 	ShopifyTransportError,
 	ShopifyUserError,
@@ -54,10 +55,12 @@ from shopify_integration.sync.engine import enqueue_sync, out_of_time, stock_wai
 VARIANT_BATCH = 25
 
 #: The metafield every product this app creates carries its ERPNext item code in. Its
-#: definition has unique values on, which is what lets `productByIdentifier` find a product
-#: by it -- the check that stops an interrupted create from making a second product.
+#: definition is of type `id` -- the only type `productByIdentifier` looks a product up by,
+#: and always unique -- which is the check that stops an interrupted create from making a
+#: second product.
 ITEM_CODE_NAMESPACE = "erpnext"
 ITEM_CODE_KEY = "item_code"
+ITEM_CODE_TYPE = "id"
 
 
 def on_item_change(doc, method=None):
@@ -636,7 +639,7 @@ def _product_shell(
 	identified = _item_code_identifier(client, store)
 
 	if identified:
-		found = _product_by_item_code(client, code)
+		found = _product_by_item_code(client, store, code)
 		if found:
 			frappe.logger("shopify_integration").info(
 				f"{code} is already {found} on {store}; finishing it instead of creating another."
@@ -660,7 +663,7 @@ def _product_shell(
 			{
 				"namespace": ITEM_CODE_NAMESPACE,
 				"key": ITEM_CODE_KEY,
-				"type": "single_line_text_field",
+				"type": ITEM_CODE_TYPE,
 				"value": code,
 			}
 		]
@@ -672,7 +675,7 @@ def _product_shell(
 		# The answer is lost or refused, and either way Shopify may hold the product. A
 		# userError is included because a unique item code already taken is how Shopify
 		# itself refuses the duplicate.
-		found = _product_by_item_code(client, code) if identified else None
+		found = _product_by_item_code(client, store, code) if identified else None
 		if not found:
 			raise
 		_record_shell(store, item, found)
@@ -883,9 +886,10 @@ def _item_code_identifier(client: ShopifyClient, store: str) -> bool:
 
 	The answer is remembered for a day when yes, and for ten minutes when no -- so a store
 	that refuses the definition is not asked again for every product, and is asked again
-	soon enough once it is fixed.
+	soon enough once it is fixed. The key names the `id` type, so a yes remembered for the
+	earlier text-typed definition is never read as one for this.
 	"""
-	cache_key = f"shopify_item_code_identifier:{store}"
+	cache_key = _item_code_cache_key(store)
 	remembered = frappe.cache().get_value(cache_key, expires=True)
 	if remembered is not None:
 		return remembered == "yes"
@@ -895,53 +899,95 @@ def _item_code_identifier(client: ShopifyClient, store: str) -> bool:
 	return ready
 
 
+def _item_code_cache_key(store: str) -> str:
+	return f"shopify_item_code_id_definition:{store}"
+
+
 def _ensure_item_code_definition(client: ShopifyClient, store: str) -> bool:
-	def unique_values() -> bool | None:
-		"""True or False for the definition's unique-values switch; None if there is none."""
+	"""Make sure the item-code definition is of type `id`, and say whether it is.
+
+	Shopify cannot change a definition's type into `id`. One of another type that no product
+	uses yet is deleted and made again; one that products already carry is left alone, and
+	products are made without the check until someone clears it.
+	"""
+
+	def current() -> dict | None:
 		data = client.execute(
 			load_query("item_code_definition"), {"namespace": ITEM_CODE_NAMESPACE}, cost_hint=5
 		)
 		for node in (data.get("metafieldDefinitions") or {}).get("nodes") or []:
 			if cstr(node.get("key")) == ITEM_CODE_KEY:
-				return bool(((node.get("capabilities") or {}).get("uniqueValues") or {}).get("enabled"))
+				return node
 		return None
 
-	state = unique_values()
-	if state is None:
-		definition = {
+	def type_of(definition: dict) -> str:
+		return cstr((definition.get("type") or {}).get("name"))
+
+	# A refusal of either write -- a userError, or a missing scope, which Shopify reports as a
+	# top-level error -- is left to the re-read below, so products still go out without the
+	# check. Transport and throttle errors still raise, and the row is tried again.
+	refused = (ShopifyUserError, ShopifyGraphQLError)
+
+	definition = current()
+	if definition and type_of(definition) != ITEM_CODE_TYPE and definition.get("metafieldsCount") == 0:
+		try:
+			client.execute(load_query("metafield_definition_delete"), {"id": definition["id"]}, cost_hint=10)
+		except refused as exc:
+			frappe.logger("shopify_integration").info(f"Item-code definition on {store}: {exc}")
+		definition = current()
+
+	if definition is None:
+		new_definition = {
 			"name": "ERPNext item code",
 			"namespace": ITEM_CODE_NAMESPACE,
 			"key": ITEM_CODE_KEY,
 			"description": "Written by the ERPNext app. Finds the product again if publishing is interrupted.",
-			"type": "single_line_text_field",
+			"type": ITEM_CODE_TYPE,
 			"ownerType": "PRODUCT",
-			"capabilities": {"uniqueValues": {"enabled": True}},
 		}
 		try:
-			client.execute(load_query("metafield_definition_create"), {"definition": definition}, cost_hint=10)
-		except ShopifyUserError as exc:
+			client.execute(
+				load_query("metafield_definition_create"), {"definition": new_definition}, cost_hint=10
+			)
+		except refused as exc:
 			# Most often a second worker made it a moment ago; the re-read below says.
 			frappe.logger("shopify_integration").info(f"Item-code definition on {store}: {exc}")
-		state = unique_values()
+		definition = current()
 
-	if state:
+	if definition and type_of(definition) == ITEM_CODE_TYPE:
 		return True
 
+	state, advice = "missing", ""
+	if definition is not None:
+		state = f"of type {type_of(definition) or 'unknown'}, not {ITEM_CODE_TYPE}"
+		if definition.get("metafieldsCount"):
+			state += (
+				f", and {definition['metafieldsCount']} product(s) already carry it, so it was left alone"
+			)
+			advice = (
+				" To fix it, clear those values and delete the definition in Shopify (Settings > "
+				"Custom data > Products); the app then makes the right one."
+			)
 	frappe.log_error(
 		title=f"Shopify duplicate check unavailable on {store}",
 		message=(
-			f"{ITEM_CODE_NAMESPACE}.{ITEM_CODE_KEY} is "
-			+ ("missing" if state is None else "there, but without unique values")
-			+ " on this store, so products are created without the item-code check that finds "
-			"one whose creation was interrupted. Every other protection still applies."
+			f"{ITEM_CODE_NAMESPACE}.{ITEM_CODE_KEY} is {state} on this store, so products are "
+			"created without the item-code check that finds one whose creation was interrupted. "
+			"Every other protection still applies." + advice
 		),
 	)
 	return False
 
 
-def _product_by_item_code(client: ShopifyClient, item_code: str) -> str | None:
+def _product_by_item_code(client: ShopifyClient, store: str, item_code: str) -> str | None:
 	identifier = {"customId": {"namespace": ITEM_CODE_NAMESPACE, "key": ITEM_CODE_KEY, "value": item_code}}
-	data = client.execute(load_query("product_by_item_code"), {"identifier": identifier}, cost_hint=2)
+	try:
+		data = client.execute(load_query("product_by_item_code"), {"identifier": identifier}, cost_hint=2)
+	except ShopifyGraphQLError as exc:
+		if "custom id" in cstr(exc).lower():
+			# The definition changed under a remembered yes; check it afresh next time.
+			frappe.cache().delete_value(_item_code_cache_key(store))
+		raise
 	return cstr((data.get("productByIdentifier") or {}).get("id")) or None
 
 

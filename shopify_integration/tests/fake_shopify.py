@@ -19,7 +19,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
-from shopify_integration.exceptions import ShopifyTransportError, ShopifyUserError
+from shopify_integration.exceptions import ShopifyGraphQLError, ShopifyTransportError, ShopifyUserError
 
 PUBLICATION = "gid://shopify/Publication/1"
 SIZE_ATTRIBUTE = "ZZ Test Size"
@@ -33,6 +33,7 @@ class Killed(BaseException):
 class FakeShop:
 	def __init__(self):
 		self.products: dict[str, dict] = {}
+		#: The erpnext.item_code definition: {"id", "type", "unique"}, or None.
 		self.definition: dict | None = None
 		self.calls: list[tuple[str, dict]] = []
 		#: op -> the occurrence after which the worker dies (the call itself took effect).
@@ -64,6 +65,7 @@ class FakeShop:
 			("productVariantsBulkCreate(", "productVariantsBulkCreate"),
 			("publishablePublish(", "publishablePublish"),
 			("metafieldDefinitionCreate(", "metafieldDefinitionCreate"),
+			("metafieldDefinitionDelete(", "metafieldDefinitionDelete"),
 			("productByIdentifier", "productByIdentifier"),
 			("query ItemCodeDefinition", "ItemCodeDefinition"),
 			("query publications", "publications"),
@@ -92,14 +94,20 @@ class FakeShop:
 
 	def _productCreate(self, v):
 		spec = v["product"]
-		code = next(
+		metafield = next(
 			(
-				m["value"]
+				m
 				for m in spec.get("metafields") or []
 				if (m["namespace"], m["key"]) == ("erpnext", "item_code")
 			),
 			None,
 		)
+		code = metafield["value"] if metafield else None
+		if metafield and self.definition and metafield.get("type") not in (None, self.definition["type"]):
+			raise ShopifyUserError(
+				"productCreate rejected the write: metafields.0.type: Type must be the same as the "
+				"definition's type"
+			)
 		if code and (self.definition or {}).get("unique"):
 			if any(p["item_code"] == code for p in self.products.values()):
 				raise ShopifyUserError("productCreate rejected the write: Value has already been taken")
@@ -208,22 +216,46 @@ class FakeShop:
 			self.products[v["id"]]["published"] = True
 		return {"publishablePublish": {"publishable": {}, "userErrors": []}}
 
+	def define(self, type_: str = "id", unique: bool = True) -> None:
+		"""Put an item-code definition on the shop, as an earlier run or a person left it."""
+		self.definition = {"id": self._gid("MetafieldDefinition"), "type": type_, "unique": unique}
+
 	def _ItemCodeDefinition(self, v):
 		if not self.definition:
 			return {"metafieldDefinitions": {"nodes": []}}
 		node = {
-			"id": "gid://shopify/MetafieldDefinition/1",
+			"id": self.definition["id"],
 			"key": "item_code",
-			"capabilities": {"uniqueValues": {"enabled": self.definition["unique"]}},
+			"type": {"name": self.definition["type"]},
+			"metafieldsCount": sum(1 for p in self.products.values() if p["item_code"]),
 		}
 		return {"metafieldDefinitions": {"nodes": [node]}}
 
 	def _metafieldDefinitionCreate(self, v):
-		capabilities = v["definition"].get("capabilities") or {}
-		self.definition = {"unique": bool((capabilities.get("uniqueValues") or {}).get("enabled"))}
-		return {"metafieldDefinitionCreate": {"createdDefinition": {"id": "x"}, "userErrors": []}}
+		if self.definition:
+			raise ShopifyUserError("metafieldDefinitionCreate rejected the write: Key is in use")
+		spec = v["definition"]
+		capabilities = spec.get("capabilities") or {}
+		# Shopify makes every `id` definition unique; other types only when asked.
+		unique = spec["type"] == "id" or bool((capabilities.get("uniqueValues") or {}).get("enabled"))
+		self.define(spec["type"], unique)
+		return {
+			"metafieldDefinitionCreate": {
+				"createdDefinition": {"id": self.definition["id"]},
+				"userErrors": [],
+			}
+		}
+
+	def _metafieldDefinitionDelete(self, v):
+		if not self.definition or v.get("id") != self.definition["id"]:
+			raise ShopifyUserError("metafieldDefinitionDelete rejected the write: Definition not found")
+		self.definition = None
+		return {"metafieldDefinitionDelete": {"deletedDefinitionId": v["id"], "userErrors": []}}
 
 	def _productByIdentifier(self, v):
+		# What the real Shopify said to the first product sent on the live store.
+		if (self.definition or {}).get("type") != "id":
+			raise ShopifyGraphQLError("Metafield definition of type 'id' is required when using custom ids.")
 		code = v["identifier"]["customId"]["value"]
 		found = next((p["id"] for p in self.products.values() if p["item_code"] == code), None)
 		return {"productByIdentifier": {"id": found} if found else None}
@@ -321,6 +353,7 @@ class ShopCase(FrappeTestCase):
 			self.addCleanup(patcher.stop)
 
 	def _forget_memos(self):
+		frappe.cache().delete_value(self.product_module._item_code_cache_key(self.store))
 		frappe.cache().delete_value(f"shopify_item_code_identifier:{self.store}")
 		if hasattr(frappe.local, "shopify_online_store_publication"):
 			delattr(frappe.local, "shopify_online_store_publication")

@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import frappe
 
-from shopify_integration.exceptions import Deferred
+from shopify_integration.exceptions import Deferred, PartialFailure, ShopifyGraphQLError
 from shopify_integration.sync import engine
 from shopify_integration.tests.fake_shopify import SIZE_ATTRIBUTE, Killed, ShopCase
 
@@ -125,7 +125,7 @@ class TestALostAnswerIsNotTakenAsNo(ShopCase):
 	def test_a_product_shopify_holds_for_the_item_is_adopted(self):
 		"""Made by a run that died before its link was written."""
 		item = self.plain()
-		self.shop.definition = {"unique": True}
+		self.shop.define()
 		self.shop._productCreate(
 			{
 				"product": {
@@ -143,15 +143,110 @@ class TestALostAnswerIsNotTakenAsNo(ShopCase):
 
 
 class TestTheItemCodeField(ShopCase):
-	def test_it_is_set_up_once_with_unique_values(self):
+	def test_it_is_set_up_once_as_an_id_field(self):
 		first, second = self.plain(), self.plain()
 		self.drain(first)
 		self.drain(second)
 
-		self.assertEqual(self.shop.definition, {"unique": True})
+		self.assertEqual(self.shop.definition["type"], "id")
 		self.assertEqual(self.shop.count("metafieldDefinitionCreate"), 1)
 		codes = sorted(p["item_code"] for p in self.shop.products.values())
 		self.assertEqual(codes, sorted([first, second]))
+		sent = [m for op, v in self.shop.calls if op == "productCreate" for m in v["product"]["metafields"]]
+		self.assertEqual({m["type"] for m in sent}, {"id"})
+
+	def test_the_text_field_the_last_version_made_is_replaced(self):
+		"""What 8e33b31 left on the live store: a unique single-line text field, on no
+		product. Shopify refuses to look a product up by it."""
+		self.shop.define("single_line_text_field")
+		wrong = self.shop.definition["id"]
+		item = self.plain()
+		self.drain(item)
+
+		deleted = [v["id"] for op, v in self.shop.calls if op == "metafieldDefinitionDelete"]
+		self.assertEqual(deleted, [wrong])
+		self.assertEqual(self.shop.definition["type"], "id")
+		self.assertEqual(self.shop.only_product()["item_code"], item)
+
+	def test_a_text_field_products_already_carry_is_left_alone(self):
+		started = frappe.utils.now_datetime()
+		self.shop.define("single_line_text_field")
+		self.shop._productCreate(
+			{
+				"product": {
+					"title": "carries a value",
+					"status": "ACTIVE",
+					"metafields": [{"namespace": "erpnext", "key": "item_code", "value": "ZZ-ELSEWHERE"}],
+				}
+			}
+		)
+		item = self.plain()
+		self.drain(item)
+
+		self.assertEqual(self.shop.count("metafieldDefinitionDelete"), 0)
+		self.assertEqual(self.shop.definition["type"], "single_line_text_field")
+		self.assertEqual(self.shop.count("productByIdentifier"), 0)
+		self.assertEqual(len(self.shop.products), 2)
+		self.assertEqual(self.link(item).sku, item)
+		self.assertTrue(
+			frappe.db.exists(
+				"Error Log",
+				{
+					"method": f"Shopify duplicate check unavailable on {self.store}",
+					"error": ["like", "%1 product(s) already carry it%"],
+					"creation": [">=", started],
+				},
+			)
+		)
+
+	def test_a_delete_refused_for_want_of_a_scope_still_publishes(self):
+		"""A missing scope is a top-level error, not a userError."""
+		self.shop.define("single_line_text_field")
+
+		def no_scope(v):
+			raise ShopifyGraphQLError("Access denied for metafieldDefinitionDelete field.")
+
+		self.shop._metafieldDefinitionDelete = no_scope
+		item = self.plain()
+		self.drain(item)
+
+		self.assertEqual(self.shop.count("metafieldDefinitionDelete"), 1)
+		self.assertEqual(self.shop.definition["type"], "single_line_text_field")
+		self.assertEqual(self.shop.count("productByIdentifier"), 0)
+		self.assertIsNone(self.shop.only_product()["item_code"])
+		self.assertEqual(self.link(item).sku, item)
+
+	def test_a_create_refused_for_want_of_a_scope_still_publishes(self):
+		def no_scope(v):
+			raise ShopifyGraphQLError("Access denied for metafieldDefinitionCreate field.")
+
+		self.shop._metafieldDefinitionCreate = no_scope
+		item = self.plain()
+		self.drain(item)
+
+		self.assertIsNone(self.shop.definition)
+		self.assertIsNone(self.shop.only_product()["item_code"])
+		self.assertEqual(self.link(item).sku, item)
+
+	def test_a_yes_remembered_by_the_last_version_is_not_trusted(self):
+		self.shop.define("single_line_text_field")
+		frappe.cache().set_value(f"shopify_item_code_identifier:{self.store}", "yes", expires_in_sec=86400)
+		item = self.plain()
+		self.drain(item)
+
+		self.assertEqual(self.shop.definition["type"], "id")
+		self.assertEqual(self.shop.only_product()["item_code"], item)
+
+	def test_a_refused_lookup_forgets_the_remembered_yes(self):
+		"""The definition changed in Shopify after the app said yes: the next try checks again."""
+		self.drain(self.plain())
+		key = self.product_module._item_code_cache_key(self.store)
+		self.assertEqual(frappe.cache().get_value(key, expires=True), "yes")
+		self.shop.definition["type"] = "single_line_text_field"
+
+		with self.assertRaises(PartialFailure):
+			self.drain(self.plain())
+		self.assertIsNone(frappe.cache().get_value(key, expires=True))
 
 	def test_a_store_that_refuses_it_still_publishes(self):
 		self.shop._metafieldDefinitionCreate = lambda v: {"metafieldDefinitionCreate": {"userErrors": []}}

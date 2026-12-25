@@ -515,7 +515,12 @@ def _feature_the_main_image(client, product_gid, wanted, owned, on_product, crea
 
 
 def _attach_to_variants(client, store, product_gid, plan, owned) -> int:
-	"""Give each variant the media of its own images, where it does not have them yet."""
+	"""Give each variant its first image, where it has none yet.
+
+	One each: Shopify holds a single media per variant, and refuses a second in the same call
+	or a later one -- and one refusal attaches nothing for any variant in the call. Every
+	image still goes on the product; only the first is the variant's own.
+	"""
 	if not plan["by_variant"]:
 		return 0
 
@@ -525,11 +530,13 @@ def _attach_to_variants(client, store, product_gid, plan, owned) -> int:
 		variant_gid = frappe.db.get_value(
 			"Shopify Item Link", {"store": store, "item_code": item_code}, "variant_gid"
 		)
-		if not variant_gid:
+		if not variant_gid or already.get(variant_gid):
 			continue
-		wanted = [owned[f] for f in files if f in owned and owned[f] not in (already.get(variant_gid) or [])]
-		if wanted:
-			variant_media.append({"variantId": variant_gid, "mediaIds": wanted})
+		# The first, not the first already on the product: one attached in its place would
+		# hold the variant, and the first would never get there.
+		first = owned.get(files[0])
+		if first:
+			variant_media.append({"variantId": variant_gid, "mediaIds": [first]})
 
 	if not variant_media:
 		return 0
