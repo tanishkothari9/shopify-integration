@@ -19,6 +19,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from shopify_integration.exceptions import ShopifyUserError
 from shopify_integration.outbound import media as media_module
 from shopify_integration.outbound.media import (
 	IMAGE_EXTENSIONS,
@@ -69,6 +70,14 @@ class _Client:
 		self.variant_media = dict(variant_media or {})
 		self.fail = fail
 		self.created, self.deleted, self.moves, self.attached = [], [], [], []
+		#: media Shopify still calls not ready when attaching, whatever its status says
+		self.still_processing: set[str] = set()
+
+	def finish_processing(self):
+		"""What Shopify does in its own time: every uploaded image becomes READY."""
+		for node in self.media:
+			if node.get("status") in ("UPLOADED", "PROCESSING"):
+				node["status"] = "READY"
 
 	def execute(self, query, variables=None, cost_hint=0):
 		variables = variables or {}
@@ -116,10 +125,20 @@ class _Client:
 		if "variantMedia" in variables:
 			self.attached.extend(variables["variantMedia"])
 			# What Shopify refuses: a variant holds one media, so more than one id in an entry,
-			# or any for a variant that has one, is an error -- and then nothing is attached.
+			# or any for a variant that has one, is an error; so is media it has not finished
+			# processing. Then nothing is attached, and the client raises, as the real one does.
+			status = {node["id"]: node.get("status") for node in self.media}
 			errors = []
 			for index, entry in enumerate(variables["variantMedia"]):
-				if len(entry["mediaIds"]) != 1:
+				if any(status.get(m) != "READY" or m in self.still_processing for m in entry["mediaIds"]):
+					errors.append(
+						{
+							"code": "NON_READY_MEDIA",
+							"field": ["variantMedia", str(index), "mediaIds"],
+							"message": "Non-ready media cannot be attached to variants.",
+						}
+					)
+				elif len(entry["mediaIds"]) != 1:
 					errors.append(
 						{
 							"field": ["variantMedia", str(index), "mediaIds"],
@@ -135,7 +154,10 @@ class _Client:
 						}
 					)
 			if errors:
-				return {"productVariantAppendMedia": {"productVariants": None, "userErrors": errors}}
+				message = "; ".join(f"{'.'.join(e['field'])}: {e['message']}" for e in errors)
+				raise ShopifyUserError(
+					f"productVariantAppendMedia rejected the write: {message}", user_errors=errors
+				)
 			for entry in variables["variantMedia"]:
 				self.variant_media.setdefault(entry["variantId"], []).extend(entry["mediaIds"])
 			return {
@@ -460,6 +482,9 @@ class TestVariants(MediaCase):
 		self._link(variant, variant="gid://shopify/ProductVariant/small", template=template)
 		client = _Client()
 
+		first = sync_item_media(client, self.store_doc, variant)
+		self.assertEqual((first["variants"], first["waiting"]), (0, 1), "not before Shopify has processed it")
+		client.finish_processing()
 		sync_item_media(client, self.store_doc, variant)
 
 		self.assertEqual(
@@ -487,6 +512,9 @@ class TestVariants(MediaCase):
 		client = _Client()
 
 		sync_item_media(client, self.store_doc, variant)
+		client.finish_processing()
+		sync_item_media(client, self.store_doc, variant)
+		self.assertEqual(len(client.attached), 1)
 		client.attached.clear()
 		sync_item_media(client, self.store_doc, variant)
 
@@ -502,6 +530,8 @@ class TestVariants(MediaCase):
 		self._link(variant, variant="gid://shopify/ProductVariant/large", template=template)
 		client = _Client()
 
+		sync_item_media(client, self.store_doc, variant)
+		client.finish_processing()
 		result = sync_item_media(client, self.store_doc, variant)
 
 		self.assertEqual(
@@ -529,7 +559,75 @@ class TestVariants(MediaCase):
 		self.assertIn(media_id("/files/small.png"), client.media_ids())
 		self.assertEqual(client.attached, [])
 		self.assertEqual(client.variant_media["gid://shopify/ProductVariant/small"], [THEIRS])
-		self.assertEqual(result["variants"], 0)
+		self.assertEqual((result["variants"], result["waiting"]), (0, 0))
+
+	def _a_colour(self):
+		attribute = _an_attribute()
+		template = TestWhatErpnextSaysTheProductShouldHave._template(self, attribute)
+		variant = self._item(image="/files/small.png", variant_of=template, attributes={attribute: "Small"})
+		self._link(template)
+		self._link(variant, variant="gid://shopify/ProductVariant/small", template=template)
+		return variant
+
+	def test_a_photo_shopify_is_still_processing_waits_rather_than_fails(self):
+		"""25 Dec: a new product's first photo row failed on "Non-ready media"."""
+		variant = self._a_colour()
+		client = _Client()
+
+		result = sync_item_media(client, self.store_doc, variant)
+
+		self.assertEqual(client.attached, [], "not asked for before Shopify is done")
+		self.assertEqual((result["variants"], result["waiting"]), (0, 1))
+		self.assertEqual(result["failures"], [])
+
+	def test_one_shown_as_ready_but_refused_as_not_waits_too(self):
+		variant = self._a_colour()
+		client = _Client()
+		sync_item_media(client, self.store_doc, variant)
+		client.finish_processing()
+		client.still_processing.add(media_id("/files/small.png"))
+
+		result = sync_item_media(client, self.store_doc, variant)
+
+		self.assertEqual((result["variants"], result["waiting"]), (0, 1))
+		self.assertEqual(client.variant_media, {})
+
+	def test_one_uploaded_earlier_but_not_showing_yet_waits(self):
+		"""In the record, not yet on the product: in flight, not lost."""
+		variant = self._a_colour()
+		client = _Client()
+		sync_item_media(client, self.store_doc, variant)
+		client.media = []
+
+		result = sync_item_media(client, self.store_doc, variant)
+
+		self.assertEqual(len(client.created), 1, "not uploaded a second time")
+		self.assertEqual((result["variants"], result["waiting"]), (0, 1))
+
+	def test_the_queue_row_is_tried_again_rather_than_failed(self):
+		from shopify_integration.api.client import ShopifyClient
+		from shopify_integration.exceptions import PartialFailure
+		from shopify_integration.outbound.media import MediaNotReady, push_media
+
+		variant = self._a_colour()
+		client = _Client()
+
+		with (
+			patch.object(ShopifyClient, "for_store", return_value=client),
+			self.assertRaises(PartialFailure) as caught,
+		):
+			push_media(self.store, [{"name": "ROW-1", "ref_docname": variant}])
+
+		waited = caught.exception.failures["ROW-1"]
+		self.assertIsInstance(waited, MediaNotReady)
+		self.assertTrue(waited.retryable, "the engine requeues a retryable error instead of failing the row")
+
+		client.finish_processing()
+		with patch.object(ShopifyClient, "for_store", return_value=client):
+			push_media(self.store, [{"name": "ROW-1", "ref_docname": variant}])
+		self.assertEqual(
+			client.variant_media, {"gid://shopify/ProductVariant/small": [media_id("/files/small.png")]}
+		)
 
 
 class TestWhenShopifyCannotProcessIt(MediaCase):

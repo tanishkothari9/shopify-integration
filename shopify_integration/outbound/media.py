@@ -24,7 +24,7 @@ import frappe
 from frappe.utils import cstr, get_datetime, get_url, now_datetime, time_diff_in_seconds
 
 from shopify_integration.api.client import ShopifyClient, load_query
-from shopify_integration.exceptions import PartialFailure
+from shopify_integration.exceptions import PartialFailure, ShopifyError, ShopifyUserError
 
 #: What Shopify will take as a product image. Anything else attached to the Item -- a PDF
 #: size chart, a supplier's invoice -- is not a photograph and is left alone.
@@ -321,6 +321,16 @@ class MediaSyncError(frappe.ValidationError):
 	"""An image ERPNext holds did not end up on the product, and somebody should know."""
 
 
+class MediaNotReady(ShopifyError):
+	"""A variant's photo is on its way, but Shopify has not finished processing it.
+
+	Retryable: Shopify attaches only media it has processed, which a photo uploaded a moment
+	ago never is. The row is tried again shortly, and the photo is attached then.
+	"""
+
+	retryable = True
+
+
 def sync_item_media(client: ShopifyClient, store_doc, item_code: str) -> dict:
 	"""Make one Shopify product's images match what ERPNext holds.
 
@@ -469,13 +479,16 @@ def _sync_media_unlocked(client: ShopifyClient, store_doc, subject: str, link) -
 	# neither call can be asked to reorder or attach a media id Shopify will not accept yet.
 	usable = {**live, **created}
 	_feature_the_main_image(client, link.product_gid, wanted, usable, on_product, created)
-	attached = _attach_to_variants(client, store_doc.name, link.product_gid, plan, usable)
+	ready = {gid for gid, node in on_product.items() if cstr(node.get("status")) == "READY"}
+	uploaded = {file_url: entry["id"] for file_url, entry in record.items()}
+	attached, waiting = _attach_to_variants(client, store_doc.name, link.product_gid, plan, uploaded, ready)
 	failures += _apply_alt_text(client, store_doc, subject, link, usable, on_product)
 
 	return {
 		"added": len(created),
 		"removed": len(to_delete),
 		"variants": attached,
+		"waiting": waiting,
 		"failures": failures,
 	}
 
@@ -514,18 +527,23 @@ def _feature_the_main_image(client, product_gid, wanted, owned, on_product, crea
 	return True
 
 
-def _attach_to_variants(client, store, product_gid, plan, owned) -> int:
-	"""Give each variant its first image, where it has none yet.
+def _attach_to_variants(client, store, product_gid, plan, uploaded, ready) -> tuple[int, int]:
+	"""Give each variant its first image, where it has none yet. Returns (attached, waiting).
 
 	One each: Shopify holds a single media per variant, and refuses a second in the same call
 	or a later one -- and one refusal attaches nothing for any variant in the call. Every
 	image still goes on the product; only the first is the variant's own.
+
+	Only once Shopify has processed it. A photo uploaded in this same pass never has been,
+	nor has one from an earlier pass that the product is not showing yet; those count as
+	waiting, and the queue tries the row again shortly.
 	"""
 	if not plan["by_variant"]:
-		return 0
+		return 0, 0
 
 	already = _variant_media(client, product_gid)
 	variant_media = []
+	waiting = 0
 	for item_code, files in plan["by_variant"].items():
 		variant_gid = frappe.db.get_value(
 			"Shopify Item Link", {"store": store, "item_code": item_code}, "variant_gid"
@@ -534,22 +552,42 @@ def _attach_to_variants(client, store, product_gid, plan, owned) -> int:
 			continue
 		# The first, not the first already on the product: one attached in its place would
 		# hold the variant, and the first would never get there.
-		first = owned.get(files[0])
-		if first:
+		first = uploaded.get(files[0])
+		if not first:
+			# Never uploaded -- not public, over the ceiling, or refused, each reported where
+			# it happened. Waiting would not change it.
+			continue
+		if first in ready:
 			variant_media.append({"variantId": variant_gid, "mediaIds": [first]})
+		else:
+			waiting += 1
 
 	if not variant_media:
-		return 0
+		return 0, waiting
 
-	result = client.execute(
-		load_query("product_variant_append_media"),
-		{"productId": product_gid, "variantMedia": variant_media},
-		cost_hint=10 + len(variant_media),
-	)
+	try:
+		result = client.execute(
+			load_query("product_variant_append_media"),
+			{"productId": product_gid, "variantMedia": variant_media},
+			cost_hint=10 + len(variant_media),
+		)
+	except ShopifyUserError as exc:
+		if not _not_ready(exc):
+			raise
+		# Read as processed, refused as not: nothing in the call was attached, so all of it
+		# waits for the next try.
+		return 0, waiting + len(variant_media)
 	errors = (result.get("productVariantAppendMedia") or {}).get("userErrors") or []
 	if errors:
 		raise MediaSyncError(f"attaching variant images failed -- {_readable(errors)}")
-	return len(variant_media)
+	return len(variant_media), waiting
+
+
+def _not_ready(exc: ShopifyUserError) -> bool:
+	"""Whether Shopify refused because it is still processing the media."""
+	return any(cstr(error.get("code")) == "NON_READY_MEDIA" for error in exc.user_errors) or (
+		"non-ready media" in cstr(exc).lower()
+	)
 
 
 # --------------------------------------------------------------------------------------
@@ -577,9 +615,21 @@ def push_media(store: str, rows: list[dict]) -> None:
 		if not item_code or not frappe.db.exists("Item", item_code):
 			continue
 		try:
-			reported = sync_item_media(client, store_doc, item_code).get("failures") or []
+			outcome = sync_item_media(client, store_doc, item_code)
+			reported = outcome.get("failures") or []
+			waiting = outcome.get("waiting") or 0
 			if reported:
+				if waiting:
+					reported.append(
+						f"{waiting} colour photo(s) still being processed by Shopify were not "
+						"attached; requeue this row once the problem above is fixed."
+					)
 				raise MediaSyncError("\n".join(reported))
+			if waiting:
+				raise MediaNotReady(
+					f"{item_code}: {waiting} colour photo(s) still being processed by Shopify; "
+					"they are attached on the next try."
+				)
 		except Exception as exc:
 			failures[row["name"]] = exc
 
