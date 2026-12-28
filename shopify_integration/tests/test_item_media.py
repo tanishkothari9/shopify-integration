@@ -546,6 +546,54 @@ class TestVariants(MediaCase):
 		)
 		self.assertEqual(result["variants"], 1)
 
+	def test_one_colour_in_three_designs_gives_each_design_its_own_photo(self):
+		"""STOITEM202607458: Dark Purple as DPRLE-1, -2 and -3, and Maroon with no design."""
+		from shopify_integration.tests.test_integration import with_hsn
+
+		shade = _an_attribute("ZZ Media Shade", ("Dark Purple", "Maroon"))
+		design = _an_attribute("ZZ Media Design", ("1", "2", "3"))
+		doc = frappe.new_doc("Item")
+		doc.item_code = doc.item_name = f"ZZ-MEDIA-TPL-{frappe.generate_hash(length=6)}"
+		doc.item_group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
+		doc.stock_uom = "Nos"
+		doc.has_variants = 1
+		doc.append("attributes", {"attribute": shade})
+		doc.append("attributes", {"attribute": design})
+		with_hsn(doc)
+		doc.insert(ignore_permissions=True)
+		template = doc.name
+		self.addCleanup(self._forget, template)
+		frappe.db.commit()
+
+		self._link(template)
+		gids = {}
+		for number in ("1", "2", "3"):
+			variant = self._item(
+				image=f"/files/dprle-{number}.png",
+				variant_of=template,
+				attributes={shade: "Dark Purple", design: number},
+			)
+			gids[variant] = f"gid://shopify/ProductVariant/dprle-{number}"
+			self._link(variant, variant=gids[variant], template=template)
+		maroon = self._item(image="/files/mhrn.png", variant_of=template, attributes={shade: "Maroon"})
+		gids[maroon] = "gid://shopify/ProductVariant/mhrn"
+		self._link(maroon, variant=gids[maroon], template=template)
+		client = _Client()
+
+		sync_item_media(client, self.store_doc, maroon)
+		client.finish_processing()
+		sync_item_media(client, self.store_doc, maroon)
+
+		self.assertEqual(
+			client.variant_media,
+			{
+				"gid://shopify/ProductVariant/dprle-1": [media_id("/files/dprle-1.png")],
+				"gid://shopify/ProductVariant/dprle-2": [media_id("/files/dprle-2.png")],
+				"gid://shopify/ProductVariant/dprle-3": [media_id("/files/dprle-3.png")],
+				"gid://shopify/ProductVariant/mhrn": [media_id("/files/mhrn.png")],
+			},
+		)
+
 	def test_a_variant_that_already_has_a_photo_keeps_it(self):
 		attribute = _an_attribute()
 		template = TestWhatErpnextSaysTheProductShouldHave._template(self, attribute)

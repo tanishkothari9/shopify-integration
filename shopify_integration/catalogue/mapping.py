@@ -20,6 +20,7 @@ from frappe.utils import cstr, flt
 from shopify_integration.catalogue.echo import inbound_write, mark
 from shopify_integration.catalogue.spelling import (
 	erpnext_attribute_value,
+	is_missing_option_value,
 	same_option_value,
 	shopify_option_value,
 	shopify_product_type,
@@ -248,6 +249,14 @@ def _write_simple_product(store: str, product: dict, variant: dict) -> dict:
 
 def _write_variant_product(store: str, product: dict, options: list[dict], variants: list[dict]) -> dict:
 	"""Map a multi-option product to an ERPNext variant template plus its variant Items."""
+	ours = _sent_by_this_app(store, product)
+	if ours:
+		# The stand-in this app sent for a variant with no value is not a value: adding it
+		# would put "Standard" on the merchant's Item Attribute.
+		options = [
+			{**option, "values": [v for v in option["values"] if not is_missing_option_value(v)]}
+			for option in options
+		]
 	attributes = [ensure_item_attribute(option) for option in options]
 
 	template_code = _template_already_linked(store, product)
@@ -261,7 +270,7 @@ def _write_variant_product(store: str, product: dict, options: list[dict], varia
 	warnings = []
 	for variant in variants:
 		variant_code = resolve_item_code(store, product, variant)
-		item, warning = _upsert_variant_item(variant_code, template, product, variant, store)
+		item, warning = _upsert_variant_item(variant_code, template, product, variant, store, ours=ours)
 		if warning:
 			warnings.append(warning)
 		links.append(
@@ -433,7 +442,9 @@ def _upsert_template(template_code: str, product: dict, attributes: list[str], i
 	return item
 
 
-def _upsert_variant_item(item_code: str, template, product: dict, variant: dict, store: str):
+def _upsert_variant_item(
+	item_code: str, template, product: dict, variant: dict, store: str, ours: bool = False
+):
 	existing = frappe.db.exists("Item", item_code)
 	item = frappe.get_doc("Item", item_code) if existing else frappe.new_doc("Item")
 	before = _content(item) if existing else None
@@ -452,7 +463,7 @@ def _upsert_variant_item(item_code: str, template, product: dict, variant: dict,
 	item.disabled = 1 if product.get("status") == "ARCHIVED" else 0
 	_apply_weight(item, variant)
 
-	warning = _apply_variant_attributes(item, variant, existing)
+	warning = _apply_variant_attributes(item, variant, existing, ours=ours)
 
 	_save_if_changed(item, before)
 	return item, warning
@@ -467,6 +478,36 @@ def _attribute_pairs(variant: dict) -> list[tuple[str, str]]:
 		if attribute and value:
 			pairs.append((attribute, value))
 	return pairs
+
+
+def _sent_by_this_app(store: str, product: dict) -> bool:
+	"""Whether ERPNext made this Shopify product. Linked the moment Shopify makes it, before a
+	single variant exists, so the echo of any variant always finds it."""
+	product_gid = cstr(product.get("id"))
+	return bool(
+		product_gid
+		and frappe.db.exists(
+			"Shopify Item Link", {"store": store, "product_gid": product_gid, "origin": "ERPNext"}
+		)
+	)
+
+
+def _without_stand_ins(item, pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+	"""Shopify's pairs, less the stand-ins this app sent for attributes the item does not have.
+
+	Only where the item has no value of its own for that attribute: an item that really is
+	"Standard" keeps it.
+	"""
+	has = {
+		cstr(row.attribute).strip().casefold()
+		for row in item.get("attributes") or []
+		if cstr(row.attribute_value).strip()
+	}
+	return [
+		(attribute, value)
+		for attribute, value in pairs
+		if not (is_missing_option_value(value) and attribute.casefold() not in has)
+	]
 
 
 def _same_attributes(item, wanted: list[tuple[str, str]]) -> bool:
@@ -489,7 +530,7 @@ def _has_stock_history(item_code: str) -> bool:
 	return bool(frappe.db.exists("Stock Ledger Entry", {"item_code": item_code, "is_cancelled": 0}))
 
 
-def _apply_variant_attributes(item, variant: dict, existing) -> str | None:
+def _apply_variant_attributes(item, variant: dict, existing, ours: bool = False) -> str | None:
 	"""Set the variant's attributes, unless ERPNext would refuse the change.
 
 	``item.set("attributes", [])`` followed by re-appending the same rows counts as a change,
@@ -503,9 +544,14 @@ def _apply_variant_attributes(item, variant: dict, existing) -> str | None:
 	that already has stock, keep the other fields and report what could not be applied rather
 	than losing the whole update.
 
+	On a product this app sent (`ours`), the stand-in for "no value" is dropped first, so a
+	variant with no Design Number neither warns on every update nor has one written in.
+
 	Returns a warning to record, or None.
 	"""
 	wanted = _attribute_pairs(variant)
+	if ours:
+		wanted = _without_stand_ins(item, wanted)
 
 	if existing and not wanted:
 		# Shopify saying nothing about the options is not Shopify saying there are none. A

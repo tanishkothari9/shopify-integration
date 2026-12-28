@@ -159,7 +159,23 @@ class FakeShop:
 		def combination(pairs):
 			return sorted((name, value.casefold()) for name, value in pairs)
 
+		# What Shopify asks of every variant: one value for every option the product has, and
+		# no option it does not have. One variant short refuses the whole batch.
+		options = {o["name"]: o for o in product["options"]}
 		for spec in v["variants"]:
+			named = [o["optionName"] for o in spec["optionValues"]]
+			if options and sorted(named) != sorted(options):
+				raise ShopifyUserError(
+					"productVariantsBulkCreate rejected the write: variants.optionValues: Variant "
+					f"options {named} do not match the product's options {sorted(options)}"
+				)
+
+		for spec in v["variants"]:
+			for o in spec["optionValues"]:
+				# A value the option does not have yet is created, as Shopify does.
+				values = options[o["optionName"]]["values"] if options else []
+				if options and o["name"].casefold() not in {x.casefold() for x in values}:
+					values.append(o["name"])
 			wanted = combination((o["optionName"], o["name"]) for o in spec["optionValues"])
 			for existing in product["variants"]:
 				have = combination((o["name"], o["value"]) for o in existing["selectedOptions"])

@@ -21,6 +21,12 @@ from frappe.utils import cstr
 #: The one Item Attribute whose values are corrected. Everything else is sent as typed.
 COLOUR_ATTRIBUTE = "Colour"
 
+#: What Shopify shows for an attribute a variant does not have. Shopify needs every variant of
+#: a product to name a value for every option; ERPNext lets one colour of a design carry a
+#: Design Number while the others carry none. Sent to Shopify only, and recognised on the way
+#: back as "not there" -- never written into ERPNext.
+MISSING_OPTION_VALUE = "Standard"
+
 #: Misspellings the shop has, keyed by `_key`. Anything not listed is trimmed and title-cased.
 COLOURS = {
 	"maheroon": "Maroon",
@@ -79,6 +85,11 @@ def shopify_product_type(item_group) -> str:
 	if not cstr(item_group).strip():
 		return ""
 	return PRODUCT_TYPES.get(_key(item_group)) or title_case(item_group)
+
+
+def is_missing_option_value(value) -> bool:
+	"""Whether a Shopify option value is the stand-in this app sends for "no value"."""
+	return _key(value) == _key(MISSING_OPTION_VALUE)
 
 
 def same_option_value(attribute, one, other) -> bool:

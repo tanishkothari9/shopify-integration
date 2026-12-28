@@ -27,7 +27,11 @@ from frappe.utils import cstr
 
 from shopify_integration.api.client import ShopifyClient, load_query
 from shopify_integration.catalogue.echo import is_echo
-from shopify_integration.catalogue.spelling import shopify_option_value, shopify_product_type
+from shopify_integration.catalogue.spelling import (
+	MISSING_OPTION_VALUE,
+	shopify_option_value,
+	shopify_product_type,
+)
 from shopify_integration.exceptions import (
 	Deferred,
 	OnlinePublishFailed,
@@ -277,6 +281,20 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# seconds later flipped it ACTIVE and published it. With no price, Shopify's status
 			# is left as it is; the save after it is priced takes it live.
 			store_doc = frappe.get_cached_doc("Shopify Store", store)
+			problems: list[str] = []
+
+			# A creation that stopped part-way -- the job killed between Shopify making the
+			# product and the last variant being linked -- is finished here, not started again.
+			# A design that cannot be finished is reported, and the rest of the update still
+			# goes: taking a product off the shop must not wait on its colour spellings.
+			#
+			# Before the status is decided: whether the product is priced is read from its
+			# variant links, and a product finished here has none until now. Decided first,
+			# it stayed off the shop until somebody saved it a second time.
+			try:
+				_finish_creation(client, store_doc, item, link.product_gid)
+			except ContentError as exc:
+				problems.append(str(exc))
 
 			# Un-ticking Publish to Shopify takes the product off the shop as DRAFT: hidden from
 			# customers, never deleted, so ticking it again brings back the same product, with
@@ -293,17 +311,7 @@ def push_products(store: str, rows: list[dict]) -> None:
 			# The storefront copy, and the manual collections it belongs to, folded into the
 			# same mutation. ERPNext is the master for all of it; where a field is empty the
 			# Item's own name and description stand in.
-			problems: list[str] = []
 			plan = None
-
-			# A creation that stopped part-way -- the job killed between Shopify making the
-			# product and the last variant being linked -- is finished here, not started again.
-			# A design that cannot be finished is reported, and the rest of the update still
-			# goes: taking a product off the shop must not wait on its colour spellings.
-			try:
-				_finish_creation(client, store_doc, item, link.product_gid)
-			except ContentError as exc:
-				problems.append(str(exc))
 
 			if store_doc.get("sync_website_content"):
 				payload.update(website_payload(store_doc, item, creating=False))
@@ -535,6 +543,7 @@ def _create_product_unlocked(client: ShopifyClient, store: str, item_code: str) 
 	# DRAFT -- correctly priced variants and all -- and DRAFT products are never published to
 	# the Online Store, so they were invisible twice over.
 	children, unpriced, any_variant_priced = _sellable_variants(children, store_doc)
+	children = _with_every_option(children)
 	has_price = (
 		any_variant_priced if item.get("has_variants") else (_selling_price(item_code, store_doc) is not None)
 	)
@@ -565,10 +574,18 @@ def _create_product_unlocked(client: ShopifyClient, store: str, item_code: str) 
 	# From here on every step can be done twice. What is already on Shopify is linked and
 	# only what is missing is made, so a creation stopped part-way is finished by the next
 	# run -- through this function or the update path -- rather than started over.
-	if children:
-		_complete_template(client, store_doc, item_code, product_gid, children, created=created)
-	else:
-		_complete_plain(client, store_doc, item, product, created=created)
+	try:
+		if children:
+			_complete_template(client, store_doc, item_code, product_gid, children, created=created)
+		else:
+			_complete_plain(client, store_doc, item, product, created=created)
+	except Exception:
+		# Shopify refused the variants, or the answer was lost. The product it just made holds
+		# only its placeholder at 0.00, and ACTIVE is one publish away from the shop. DRAFT
+		# until the retry -- the update path -- finishes it and takes it live.
+		if created and status == "ACTIVE":
+			_hold_as_draft(client, item_code, product_gid)
+		raise
 
 	# The publish decision is recorded only once the publish has worked. Recorded first, a
 	# refused or throttled publish -- or a job stopped in between -- left the product ACTIVE,
@@ -761,7 +778,9 @@ def _finish_creation(client: ShopifyClient, store_doc, item, product_gid: str) -
 	if item.get("has_variants"):
 		children, _, _ = _sellable_variants(_variants_of(item.name), store_doc)
 		if children:
-			_complete_template(client, store_doc, item.name, product_gid, children, created=False)
+			_complete_template(
+				client, store_doc, item.name, product_gid, _with_every_option(children), created=False
+			)
 		return
 
 	# The SKU, not the variant id: the echo of products/create can write the variant id onto
@@ -865,7 +884,11 @@ def _assert_distinct_options(owner: str, children: list[dict]) -> None:
 		return
 
 	def describe(child: dict) -> str:
-		return ", ".join(f"{row.attribute} {cstr(row.attribute_value).strip()!r}" for row in child["values"])
+		return ", ".join(
+			f"{row.attribute} {cstr(row.attribute_value).strip()!r}"
+			for row in child["values"]
+			if not row.get("missing")
+		)
 
 	lines = [
 		f"{first['item_code']} ({describe(first)}) and {second['item_code']} ({describe(second)}) "
@@ -1357,6 +1380,57 @@ def _variants_of(template: str) -> list[dict]:
 	return children
 
 
+def _with_every_option(children: list[dict]) -> list[dict]:
+	"""The variants, each with a value for every attribute any of them uses.
+
+	Shopify needs every variant of a product to name a value for every option. ERPNext does
+	not: STOITEM202607458 has Dark Purple in three design numbers and four other colours with
+	a colour alone. Sent as they were, the product got both options, the four colours named
+	one, and Shopify refused the whole batch -- leaving an empty product behind.
+
+	A missing value is sent as MISSING_OPTION_VALUE. The rows are copies, marked `missing`;
+	the variants' attributes in ERPNext are never touched. Where every variant uses the same
+	attributes -- nearly every design -- the list comes back exactly as it went in.
+	"""
+
+	def named(row) -> bool:
+		return bool(cstr(row.attribute).strip() and cstr(row.attribute_value).strip())
+
+	every: list[str] = []
+	for child in children:
+		for row in child["values"]:
+			name = cstr(row.attribute).strip()
+			if named(row) and name not in every:
+				every.append(name)
+
+	filled = []
+	for child in children:
+		has = {cstr(row.attribute).strip() for row in child["values"] if named(row)}
+		missing = [name for name in every if name not in has]
+		if not missing:
+			filled.append(child)
+			continue
+		stand_ins = [
+			frappe._dict(attribute=name, attribute_value=MISSING_OPTION_VALUE, missing=True)
+			for name in missing
+		]
+		filled.append({**child, "values": [*child["values"], *stand_ins]})
+	return filled
+
+
+def _hold_as_draft(client: ShopifyClient, item_code: str, product_gid: str) -> None:
+	"""Take a product that could not be finished back to DRAFT. Never raises: the failure
+	that brought it here is the one to report."""
+	try:
+		client.execute(
+			load_query("product_update"), {"product": {"id": product_gid, "status": "DRAFT"}}, cost_hint=10
+		)
+	except Exception as exc:
+		frappe.logger("shopify_integration").warning(
+			f"{item_code}: could not set {product_gid} back to DRAFT after its variants failed: {exc}"
+		)
+
+
 def _options_from(children: list[dict]) -> list[dict]:
 	"""Shopify product options, built from the values the variants actually use.
 
@@ -1493,9 +1567,11 @@ def _attach_to_published_template(client: ShopifyClient, store: str, item_code: 
 			pluck="item_code",
 		)
 	)
-	_assert_distinct_options(
-		template, [c for c in siblings if c["item_code"] in on_product or c["item_code"] == item_code]
+	together = _with_every_option(
+		[c for c in siblings if c["item_code"] in on_product or c["item_code"] == item_code]
 	)
+	_assert_distinct_options(template, together)
+	child = next(c for c in together if c["item_code"] == item_code)
 
 	store_doc = frappe.get_cached_doc("Shopify Store", store)
 	_create_variants(client, parent, [child], store_doc, first=False)
