@@ -48,7 +48,7 @@ from shopify_integration.outbound.content import (
 	validate_category_metafields,
 	website_payload,
 )
-from shopify_integration.outbound.media import enqueue_media
+from shopify_integration.outbound.media import enqueue_media, sendable_files
 from shopify_integration.shopify_integration.doctype.shopify_item_link.shopify_item_link import (
 	linked_stores,
 )
@@ -543,7 +543,7 @@ def _create_product_unlocked(client: ShopifyClient, store: str, item_code: str) 
 	# DRAFT -- correctly priced variants and all -- and DRAFT products are never published to
 	# the Online Store, so they were invisible twice over.
 	children, unpriced, any_variant_priced = _sellable_variants(children, store_doc)
-	children = _with_every_option(children)
+	children = _with_every_option(_photographed(store, item_code, children))
 	has_price = (
 		any_variant_priced if item.get("has_variants") else (_selling_price(item_code, store_doc) is not None)
 	)
@@ -777,6 +777,7 @@ def _finish_creation(client: ShopifyClient, store_doc, item, product_gid: str) -
 
 	if item.get("has_variants"):
 		children, _, _ = _sellable_variants(_variants_of(item.name), store_doc)
+		children = _photographed(store_doc.name, item.name, children)
 		if children:
 			_complete_template(
 				client, store_doc, item.name, product_gid, _with_every_option(children), created=False
@@ -1380,6 +1381,42 @@ def _variants_of(template: str) -> list[dict]:
 	return children
 
 
+def _photographed(store: str, template: str, children: list[dict]) -> list[dict]:
+	"""The colours to send: once any colour of a design has a photo, only those that do.
+
+	The owner's rule for the website: a colour goes up with its own photo or not at all -- one
+	Shopify can fetch, so a private phone photo does not count. While no colour has one, the
+	design goes up whole, as before. A colour already on the shop is
+	never taken off by this -- only a new one waits. It joins by itself when its photo is
+	added and its Item saved, through the path that adds a new size to a live product.
+	"""
+	with_photo = {child["item_code"] for child in children if sendable_files(child["item_code"])}
+	if not with_photo:
+		return children
+
+	codes = [child["item_code"] for child in children]
+	on_shop = set(
+		frappe.get_all(
+			"Shopify Item Link",
+			filters={
+				"store": store,
+				"item_code": ["in", codes],
+				"product_gid": ["is", "set"],
+				"is_template": 0,
+			},
+			pluck="item_code",
+		)
+	)
+	waiting = [code for code in codes if code not in with_photo and code not in on_shop]
+	if waiting:
+		frappe.logger("shopify_integration").info(
+			f"{template}: leaving {len(waiting)} colour(s) off {store} until they have a photo "
+			f"-- {', '.join(waiting)}. Add the photo to the colour's Item and save it, and it "
+			"joins the product by itself."
+		)
+	return [child for child in children if child["item_code"] not in waiting]
+
+
 def _with_every_option(children: list[dict]) -> list[dict]:
 	"""The variants, each with a value for every attribute any of them uses.
 
@@ -1567,9 +1604,12 @@ def _attach_to_published_template(client: ShopifyClient, store: str, item_code: 
 			pluck="item_code",
 		)
 	)
-	together = _with_every_option(
-		[c for c in siblings if c["item_code"] in on_product or c["item_code"] == item_code]
-	)
+	together = [c for c in siblings if c["item_code"] in on_product or c["item_code"] == item_code]
+	if item_code not in {c["item_code"] for c in _photographed(store, template, together)}:
+		# Waiting for its photo, and said so in the log. Handled: nothing else is to make a
+		# product of it.
+		return True
+	together = _with_every_option(together)
 	_assert_distinct_options(template, together)
 	child = next(c for c in together if c["item_code"] == item_code)
 

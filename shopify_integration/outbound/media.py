@@ -71,7 +71,7 @@ def public_url(file_url: str, subject: str) -> str | None:
 	if file_url.startswith(("http://", "https://")):
 		return file_url
 
-	if frappe.db.exists("File", {"file_url": file_url, "is_private": 1}):
+	if is_private_file(file_url):
 		frappe.logger("shopify_integration").info(
 			f"Not sending {subject}'s image to Shopify: {file_url} is a private file, and "
 			f"Shopify has no session to fetch it with. Re-upload it unticked as private."
@@ -89,6 +89,11 @@ def public_url(file_url: str, subject: str) -> str | None:
 
 	# The path is already URL-ish but filenames routinely carry spaces and commas.
 	return base + quote(file_url, safe="/:@&=+$,-_.!~*'()")
+
+
+def is_private_file(file_url: str) -> bool:
+	"""Whether Frappe serves this file only to a logged-in session, so Shopify cannot fetch it."""
+	return bool(frappe.db.exists("File", {"file_url": cstr(file_url).strip(), "is_private": 1}))
 
 
 def _is_image(file_url: str) -> bool:
@@ -129,6 +134,15 @@ def desired_files(item_code: str) -> list[str]:
 			seen.add(file_url)
 			ordered.append(file_url)
 	return ordered
+
+
+def sendable_files(item_code: str) -> list[str]:
+	"""The Item's photographs Shopify can actually fetch: `desired_files` less the private ones.
+
+	A phone photo kept on the Item as a private file is in `desired_files`, and is turned away
+	when it is sent. Counted as a photo, it would put a colour on the shop with no picture.
+	"""
+	return [file_url for file_url in desired_files(item_code) if not is_private_file(file_url)]
 
 
 def product_subject(item_code: str) -> str:
