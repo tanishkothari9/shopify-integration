@@ -67,6 +67,8 @@ class FakeShop:
 			("metafieldDefinitionCreate(", "metafieldDefinitionCreate"),
 			("metafieldDefinitionDelete(", "metafieldDefinitionDelete"),
 			("productByIdentifier", "productByIdentifier"),
+			("inventoryItemUpdate(", "inventoryItemUpdate"),
+			("query inventoryItemWeights", "inventoryItemWeights"),
 			("query ItemCodeDefinition", "ItemCodeDefinition"),
 			("query publications", "publications"),
 			("query productStatus", "productStatus"),
@@ -149,6 +151,8 @@ class FakeShop:
 			inventory = spec.get("inventoryItem") or {}
 			if "sku" in inventory:
 				variant["sku"] = inventory["sku"]
+			if "measurement" in inventory:
+				variant["inventoryItem"]["measurement"] = inventory["measurement"]
 		return {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}
 
 	def _productVariantsBulkCreate(self, v):
@@ -192,7 +196,15 @@ class FakeShop:
 					"selectedOptions": [
 						{"name": o["optionName"], "value": o["name"]} for o in spec["optionValues"]
 					],
-					"inventoryItem": {"id": self._gid("InventoryItem"), "tracked": True},
+					"inventoryItem": {
+						"id": self._gid("InventoryItem"),
+						"tracked": True,
+						**(
+							{"measurement": spec["inventoryItem"]["measurement"]}
+							if "measurement" in spec["inventoryItem"]
+							else {}
+						),
+					},
 				}
 			)
 		return {"productVariantsBulkCreate": {"productVariants": [], "userErrors": []}}
@@ -231,6 +243,30 @@ class FakeShop:
 		if v["id"] in self.products:
 			self.products[v["id"]]["published"] = True
 		return {"publishablePublish": {"publishable": {}, "userErrors": []}}
+
+	def inventory_item(self, gid: str) -> dict | None:
+		for product in self.products.values():
+			for variant in product["variants"]:
+				if variant["inventoryItem"]["id"] == gid:
+					return variant["inventoryItem"]
+		return None
+
+	def _inventoryItemWeights(self, v):
+		nodes = []
+		for gid in v["ids"]:
+			item = self.inventory_item(gid)
+			# Shopify reports an unweighed item as 0 kg, not as no weight.
+			weight = (item or {}).get("measurement", {}).get("weight") or {"unit": "KILOGRAMS", "value": 0.0}
+			nodes.append({"id": gid, "measurement": {"weight": weight}} if item else None)
+		return {"nodes": nodes}
+
+	def _inventoryItemUpdate(self, v):
+		item = self.inventory_item(v["id"])
+		if not item:
+			raise ShopifyUserError("inventoryItemUpdate rejected the write: Inventory item does not exist")
+		if "measurement" in v["input"]:
+			item["measurement"] = v["input"]["measurement"]
+		return {"inventoryItemUpdate": {"inventoryItem": {"id": v["id"]}, "userErrors": []}}
 
 	def define(self, type_: str = "id", unique: bool = True) -> None:
 		"""Put an item-code definition on the shop, as an earlier run or a person left it."""

@@ -242,7 +242,14 @@ def _write_simple_product(store: str, product: dict, variant: dict) -> dict:
 		"Shopify Item Link", {"store": store, "product_gid": product_gid, "is_template": 0}, "item_code"
 	)
 	item_code = linked or resolve_item_code(store, product, variant)
-	item = _upsert_item(item_code, product, variant, item_group=item_group_for(product), store=store)
+	item = _upsert_item(
+		item_code,
+		product,
+		variant,
+		item_group=item_group_for(product),
+		store=store,
+		ours=_sent_by_this_app(store, product),
+	)
 	link = upsert_link(store, item_code=item.name, product=product, variant=variant, is_variant=False)
 	return {"item": item.name, "links": [link], "template": None}
 
@@ -353,7 +360,9 @@ def _stock_item(*variants: dict) -> int:
 	return 0
 
 
-def _upsert_item(item_code: str, product: dict, variant: dict, item_group: str, store: str):
+def _upsert_item(
+	item_code: str, product: dict, variant: dict, item_group: str, store: str, ours: bool = False
+):
 	existing = frappe.db.exists("Item", item_code)
 	item = frappe.get_doc("Item", item_code) if existing else frappe.new_doc("Item")
 	before = _content(item) if existing else None
@@ -369,7 +378,7 @@ def _upsert_item(item_code: str, product: dict, variant: dict, item_group: str, 
 		item.item_name = _item_name(product, variant)
 		item.description = product.get("description") or item.item_name
 	item.disabled = 1 if product.get("status") == "ARCHIVED" else 0
-	_apply_weight(item, variant)
+	_apply_weight(item, variant, ours=ours)
 	_apply_supplier(item, product, store)
 
 	_save_if_changed(item, before)
@@ -461,7 +470,7 @@ def _upsert_variant_item(
 		item.item_name = _item_name(product, variant)
 		item.description = product.get("description") or item.item_name
 	item.disabled = 1 if product.get("status") == "ARCHIVED" else 0
-	_apply_weight(item, variant)
+	_apply_weight(item, variant, ours=ours)
 
 	warning = _apply_variant_attributes(item, variant, existing, ours=ours)
 
@@ -588,11 +597,20 @@ def _item_name(product: dict, variant: dict) -> str:
 	return title[:140]
 
 
-def _apply_weight(item, variant: dict) -> None:
+def _apply_weight(item, variant: dict, ours: bool = False) -> None:
+	"""Copy Shopify's weight onto the Item -- except the 1 kg this app sends for every piece.
+
+	On a product this app sent, that 1 kg is how shipping counts pieces, not what the piece
+	weighs, and it must not replace ERPNext's own weight or fill one in where there is none.
+	"""
+	from shopify_integration.outbound.piece_weight import is_piece_weight
+
 	measurement = ((variant.get("inventoryItem") or {}).get("measurement") or {}).get("weight") or {}
 	value = measurement.get("value")
 	unit = measurement.get("unit")
 	if value in (None, "") or unit not in WEIGHT_UOM:
+		return
+	if ours and is_piece_weight(value, unit):
 		return
 	# flt, not parse_money. Weight is a measurement, not money: Shopify sends it as a JSON
 	# number, and the money parser refuses floats on purpose. Routing it through there made

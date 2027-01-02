@@ -1,0 +1,19 @@
+# Sets one inventory item's weight and nothing else. Used by the one-off that gives every
+# piece 1 kg, for shipping by the piece.
+mutation inventoryItemWeightUpdate($id: ID!, $input: InventoryItemInput!) {
+  inventoryItemUpdate(id: $id, input: $input) {
+    inventoryItem {
+      id
+      measurement {
+        weight {
+          unit
+          value
+        }
+      }
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}

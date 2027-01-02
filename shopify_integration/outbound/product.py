@@ -49,6 +49,7 @@ from shopify_integration.outbound.content import (
 	website_payload,
 )
 from shopify_integration.outbound.media import enqueue_media, sendable_files
+from shopify_integration.outbound.piece_weight import piece_weight
 from shopify_integration.shopify_integration.doctype.shopify_item_link.shopify_item_link import (
 	linked_stores,
 )
@@ -1018,7 +1019,12 @@ def _product_by_item_code(client: ShopifyClient, store: str, item_code: str) -> 
 def _fill_variant(client: ShopifyClient, product_gid: str, variant_gid: str, item, store_doc) -> None:
 	variant: dict = {
 		"id": variant_gid,
-		"inventoryItem": {"sku": cstr(item.item_code)[:255], "tracked": bool(item.is_stock_item)},
+		"inventoryItem": {
+			"sku": cstr(item.item_code)[:255],
+			"tracked": bool(item.is_stock_item),
+			# Shipping is charged by the piece, counted as weight. See piece_weight.
+			"measurement": piece_weight(),
+		},
 		# Stated rather than left to the shop's default: a variant that keeps selling at zero
 		# is an oversell on a one-piece colour.
 		"inventoryPolicy": "DENY",
@@ -1510,6 +1516,7 @@ def _create_variants(
 			"inventoryItem": {
 				"sku": cstr(child["item_code"])[:255],
 				"tracked": bool(frappe.db.get_value("Item", child["item_code"], "is_stock_item")),
+				"measurement": piece_weight(),
 			},
 			"inventoryPolicy": "DENY",
 		}

@@ -1,0 +1,15 @@
+# The weight Shopify holds for each inventory item, read before the one-off that gives every
+# piece 1 kg, so a weight somebody already set is left alone.
+query inventoryItemWeights($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on InventoryItem {
+      id
+      measurement {
+        weight {
+          unit
+          value
+        }
+      }
+    }
+  }
+}
